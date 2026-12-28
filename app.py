@@ -47,10 +47,26 @@ async def load_models():
     """Initialize API clients on startup"""
     global genai_client
     
-    print("[startup] Initializing Gemini client for transcription and AI responses")
-    genai.configure(api_key=GOOGLE_API_KEY)
-    genai_client = genai.GenerativeModel('gemini-2.5-flash-lite')
-    print("[startup] Gemini client ready")
+    if GOOGLE_API_KEY:
+        print("[startup] Initializing default Gemini client")
+        genai.configure(api_key=GOOGLE_API_KEY)
+        genai_client = genai.GenerativeModel('gemini-2.5-flash-lite')
+        print("[startup] Gemini client ready")
+    else:
+        print("[startup] No server GOOGLE_API_KEY set; waiting for BYOK client keys")
+
+
+def get_model_for_key(api_key: Optional[str] = None):
+    """Return a Gemini model configured with the user's BYOK key, or the server default."""
+    key = (api_key or "").strip()
+    if key:
+        genai.configure(api_key=key)
+        return genai.GenerativeModel('gemini-2.5-flash-lite')
+    if GOOGLE_API_KEY:
+        genai.configure(api_key=GOOGLE_API_KEY)
+    if genai_client:
+        return genai_client
+    raise Exception("No Gemini API key configured. Please enter your Gemini API key (BYOK).")
 
 
 @app.on_event("startup")
@@ -60,10 +76,9 @@ async def startup_event():
 
 
 
-async def transcribe_audio(audio_data: np.ndarray, language: Optional[str] = None) -> tuple[str, str]:
+async def transcribe_audio(audio_data: np.ndarray, language: Optional[str] = None, api_key: Optional[str] = None) -> tuple[str, str]:
     """Transcribe audio using Gemini's audio understanding with improved language detection"""
-    if not genai_client:
-        raise Exception("Gemini client not initialized.")
+    model = get_model_for_key(api_key)
     
     # Save audio to temporary file
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
@@ -96,7 +111,7 @@ Important:
 - If English, use standard English text"""
         
         # Get transcription from Gemini
-        response = genai_client.generate_content([audio_file, prompt])
+        response = model.generate_content([audio_file, prompt])
         text = response.text.strip()
         
         # Detect language from transcription
@@ -239,7 +254,7 @@ def detect_crisis_keywords(text: str) -> tuple[bool, str]:
 
 
 
-async def get_ai_response(prompt: str, language: str = "en", max_retries: int = 3) -> str:
+async def get_ai_response(prompt: str, language: str = "en", max_retries: int = 3, api_key: Optional[str] = None) -> str:
     """Get AI response from Gemini with retry logic and multi-language support"""
     
     # Language configuration
@@ -296,9 +311,10 @@ User message: {prompt}
 
 Your response:"""
     
+    model = get_model_for_key(api_key)
     for attempt in range(max_retries):
         try:
-            response = genai_client.generate_content(system_context)
+            response = model.generate_content(system_context)
             return response.text.replace('*', '').replace('#', '').replace('`', '')
         except Exception as e:
             error_msg = str(e)
@@ -637,6 +653,14 @@ async def get_client():
                     </select>
                 </div>
                 
+                <div class="language-selector" style="margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                    <label>🔑 Your Gemini API Key (BYOK, optional):</label>
+                    <input type="password" id="byokKeyInput" placeholder="AIza... (stored only in your browser)" style="flex: 1; min-width: 220px; padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 13px;" />
+                    <button type="button" onclick="saveByokKey()" style="min-width: auto; padding: 8px 14px; font-size: 13px; background: #2563eb; color: #fff;">Save &amp; Use Key</button>
+                    <button type="button" onclick="clearByokKey()" style="min-width: auto; padding: 8px 12px; font-size: 13px; background: #64748b; color: #fff;">Clear</button>
+                    <span id="byokStatus" style="font-size: 12px; color: #475569;">Using server default</span>
+                </div>
+                
                 <div class="button-group">
                     <button class="btn-connect" onclick="connect()">🔌 Connect</button>
                     <button class="btn-record" onclick="startRecording()" id="recordBtn" disabled>🎤 Start Recording</button>
@@ -652,6 +676,58 @@ async def get_client():
             let mediaRecorder = null;
             let audioChunks = [];
             
+            const BYOK_STORAGE_KEY = 'ravisha_byok_gemini_key';
+
+            function updateByokStatus(hasCustom) {
+                const el = document.getElementById('byokStatus');
+                if (!el) return;
+                el.textContent = hasCustom ? '✓ Using your Gemini key' : 'Using server default';
+                el.style.color = hasCustom ? '#15803d' : '#475569';
+            }
+
+            async function saveByokKey() {
+                const input = document.getElementById('byokKeyInput');
+                const key = (input?.value || '').trim();
+                if (!key) {
+                    clearByokKey();
+                    return;
+                }
+                localStorage.setItem(BYOK_STORAGE_KEY, key);
+                updateByokStatus(true);
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'set_api_key', api_key: key }));
+                }
+                try {
+                    const res = await fetch('/verify-key', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ api_key: key })
+                    });
+                    const out = await res.json();
+                    addMessage('system', out.valid ? '🔑 Your Gemini API key is valid and active for this session.' : ('⚠️ Key check failed: ' + (out.error || 'invalid key')));
+                } catch (e) {
+                    addMessage('system', '⚠️ Could not verify key right now, but it will be sent when connected.');
+                }
+            }
+
+            function clearByokKey() {
+                localStorage.removeItem(BYOK_STORAGE_KEY);
+                const input = document.getElementById('byokKeyInput');
+                if (input) input.value = '';
+                updateByokStatus(false);
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'set_api_key', api_key: '' }));
+                }
+                addMessage('system', 'Cleared custom key. Switched back to server default.');
+            }
+
+            window.addEventListener('DOMContentLoaded', () => {
+                const saved = localStorage.getItem(BYOK_STORAGE_KEY) || '';
+                const input = document.getElementById('byokKeyInput');
+                if (saved && input) input.value = saved;
+                updateByokStatus(Boolean(saved));
+            });
+
             function connect() {
                 const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
                 const wsUrl = `${protocol}//${window.location.host}/ws`;
@@ -661,6 +737,10 @@ async def get_client():
                     document.getElementById('status').textContent = '● Connected - Ready to Help';
                     document.getElementById('status').className = 'connected';
                     document.getElementById('recordBtn').disabled = false;
+                    const savedKey = (localStorage.getItem(BYOK_STORAGE_KEY) || '').trim();
+                    if (savedKey) {
+                        ws.send(JSON.stringify({ type: 'set_api_key', api_key: savedKey }));
+                    }
                     addMessage('system', '✓ Connected! Select your language and start recording to begin.');
                 };
                 
@@ -866,6 +946,7 @@ async def websocket_endpoint(websocket: WebSocket):
     """WebSocket endpoint for real-time audio processing"""
     await websocket.accept()
     print("[websocket] Client connected")
+    session_api_key: Optional[str] = None
     
     try:
         await websocket.send_json({
@@ -877,12 +958,22 @@ async def websocket_endpoint(websocket: WebSocket):
             # Receive data from client
             data = await websocket.receive_json()
             
+            if data.get("type") == "set_api_key":
+                provided = (data.get("api_key") or "").strip()
+                session_api_key = provided if provided else None
+                await websocket.send_json({
+                    "type": "api_key_status",
+                    "using_custom_key": bool(session_api_key)
+                })
+                continue
+            
             if data.get("type") == "audio":
                 try:
                     # Decode base64 audio
                     audio_base64 = data.get("data")
                     audio_format = data.get("format", "webm")
                     forced_language = data.get("language", None)  # Get language hint from client
+                    active_api_key = (data.get("api_key") or "").strip() or session_api_key
                     
                     # Convert base64 to bytes
                     audio_bytes = base64.b64decode(audio_base64)
@@ -919,7 +1010,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         pass
                     
                     # Transcribe with forced language if provided
-                    text, language = await transcribe_audio(audio_data, language=forced_language)
+                    text, language = await transcribe_audio(audio_data, language=forced_language, api_key=active_api_key)
                     
                     if not text:
                         await websocket.send_json({
@@ -962,7 +1053,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     
                     # Get AI response with error handling
                     try:
-                        ai_response = await get_ai_response(text, language)
+                        ai_response = await get_ai_response(text, language, api_key=active_api_key)
                         print(f"[websocket] AI Response (first 100 chars): {ai_response[:100]}")
                     except Exception as e:
                         print(f"[websocket] AI response failed: {e}")
@@ -1007,8 +1098,24 @@ async def health_check():
     """Health check endpoint"""
     return {
         "status": "healthy",
-        "gemini_initialized": genai_client is not None
+        "gemini_initialized": genai_client is not None,
+        "byok_supported": True
     }
+
+
+@app.post("/verify-key")
+async def verify_api_key(payload: dict):
+    """Validate a user-supplied Gemini API key without storing or logging it."""
+    key = (payload.get("api_key") or "").strip()
+    if not key:
+        return {"valid": False, "error": "API key is empty"}
+    try:
+        genai.configure(api_key=key)
+        test_model = genai.GenerativeModel('gemini-2.5-flash-lite')
+        _ = test_model.generate_content("Reply with OK")
+        return {"valid": True}
+    except Exception as exc:
+        return {"valid": False, "error": str(exc)[:200]}
 
 
 @app.get("/tts")
