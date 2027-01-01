@@ -13,7 +13,7 @@ export interface VoiceCaptureOptions {
   onUtteranceEnd: () => void;
 }
 
-const MIN_BARGE_IN_CHUNKS = 7; // ~280 ms sustained loud speech to barge in
+const MIN_BARGE_IN_CHUNKS = 12; // ~480 ms sustained voiced speech to barge in
 
 // Inline Blob AudioWorklet (mirrors TinyASR's official 3-tap anti-alias resampler to 16 kHz / 40 ms).
 const WORKLET_SOURCE = `
@@ -365,9 +365,10 @@ export class VoiceCapture {
 
     const rms = computeRms(chunk);
     const normalizedLevel = Math.min(1, rms * 10);
+    const pitchHz = this.opts.onPitch ? detectPitchHz(chunk, 16000) : null;
     this.opts.onLevel(normalizedLevel);
     if (this.opts.onPitch) {
-      this.opts.onPitch(detectPitchHz(chunk, 16000));
+      this.opts.onPitch(pitchHz);
     }
 
     // Push-to-talk mode streams directly while held.
@@ -381,13 +382,16 @@ export class VoiceCapture {
     const aiActive = this.opts.isAiActive();
     if (aiActive) {
       // Do not feed Ravisha's own speaker output into TinyASR.
-      // Only trigger barge-in when explicitly enabled and sustained loud speech is heard.
+      // Only trigger opt-in barge-in on sustained, clearly voiced speech.
       if (!this.opts.bargeInEnabled) {
         this.consecutiveBargeInChunks = 0;
         return;
       }
-      const bargeThreshold = Math.max(0.065, this.noiseFloor * 5.5);
-      if (rms >= bargeThreshold) {
+      const bargeThreshold = Math.max(0.11, this.noiseFloor * 7);
+      const isStrongVoice =
+        rms >= bargeThreshold &&
+        (this.opts.onPitch ? pitchHz !== null : true);
+      if (isStrongVoice) {
         this.consecutiveBargeInChunks++;
         if (this.consecutiveBargeInChunks >= MIN_BARGE_IN_CHUNKS) {
           this.consecutiveBargeInChunks = 0;

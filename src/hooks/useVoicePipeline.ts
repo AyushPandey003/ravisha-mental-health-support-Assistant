@@ -32,16 +32,31 @@ import type {
   UserSettings,
 } from '../types';
 
-const STORAGE_SETTINGS_KEY = 'ravisha.settings.v2';
+const STORAGE_SETTINGS_KEY = 'ravisha.settings.v3';
+const LEGACY_SETTINGS_KEY = 'ravisha.settings.v2';
 const STORAGE_MESSAGES_KEY = 'ravisha.messages.v2';
 const STORAGE_API_LOCAL_KEY = 'ravisha.api.local.v2';
 const STORAGE_API_SESSION_KEY = 'ravisha.api.session.v2';
 
 function loadSettings(): UserSettings {
   try {
-    const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<UserSettings>) };
+    const rawV3 = localStorage.getItem(STORAGE_SETTINGS_KEY);
+    if (rawV3) {
+      return { ...DEFAULT_SETTINGS, ...(JSON.parse(rawV3) as Partial<UserSettings>) };
+    }
+    const rawV2 = localStorage.getItem(LEGACY_SETTINGS_KEY);
+    if (rawV2) {
+      const legacy = JSON.parse(rawV2) as Partial<UserSettings>;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...legacy,
+        // Apply safer audio defaults on upgrade so stale flags don't cause interruptions or haze.
+        bargeInEnabled: false,
+        ttsBackend: 'wasm',
+        speakingSpeed: 1.0,
+      };
+    }
+    return DEFAULT_SETTINGS;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -234,6 +249,8 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   const endOfTurnTimerRef = useRef<number | null>(null);
   const reopenSessionTimerRef = useRef<number | null>(null);
   const generationIdRef = useRef(0);
+  const pendingTtsChunksRef = useRef(0);
+  const pendingTtsGenRef = useRef(0);
   const llmAbortRef = useRef<AbortController | null>(null);
   const llmStreamingRef = useRef(false);
   const turnStartTimeRef = useRef<number | null>(null);
@@ -257,7 +274,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   }, []);
 
   const scheduleReopenAsrSession = useCallback(
-    (delayMs = 250) => {
+    (delayMs = 500) => {
       if (reopenSessionTimerRef.current !== null) {
         window.clearTimeout(reopenSessionTimerRef.current);
       }
@@ -267,6 +284,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           micActiveRef.current &&
           settingsRef.current.interactionMode === 'hands-free' &&
           !llmStreamingRef.current &&
+          pendingTtsChunksRef.current === 0 &&
           !playerRef.current?.isPlaying() &&
           !finalizingTurnRef.current
         ) {
@@ -291,9 +309,9 @@ export function useVoicePipeline(): UseVoicePipelineResult {
       playerRef.current = new AudioQueuePlayer((playing) => {
         if (!playing) {
           setPreviewingVoice(false);
-          if (!llmStreamingRef.current) {
+          if (!llmStreamingRef.current && pendingTtsChunksRef.current === 0) {
             setPipelineState(micActiveRef.current ? 'listening' : 'idle');
-            scheduleReopenAsrSession(250);
+            scheduleReopenAsrSession(500);
           }
         } else {
           setPipelineState('speaking');
@@ -306,6 +324,8 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   const abortCurrentTurn = useCallback(
     (keepListeningState = false) => {
       generationIdRef.current += 1;
+      pendingTtsChunksRef.current = 0;
+      pendingTtsGenRef.current = generationIdRef.current;
       llmStreamingRef.current = false;
       if (llmAbortRef.current) {
         llmAbortRef.current.abort();
@@ -373,6 +393,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           pendingModelLoadersRef.current.get(file)?.resolve();
           pendingModelLoadersRef.current.delete(file);
         } else if (msg.type === 'events') {
+          if (!activeSessionStartedRef.current) return;
           const events = msg.events as TinyAsrEvent[];
           const prevText = getTranscriptText(transcriptStateRef.current, true);
           transcriptStateRef.current = applyTinyAsrEvents(
@@ -383,8 +404,9 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           const hasCommitOrReplace = events.some(
             (e) => e.type === 'commit' || e.type === 'replace',
           );
+          const hasRealSpeechChars = /[\p{L}\p{N}]/u.test(nextText);
 
-          if (nextText) {
+          if (nextText && hasRealSpeechChars) {
             setLiveUserCaption(nextText);
             hasSpeechTextRef.current = true;
             if (
@@ -533,8 +555,15 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           const pcm = msg.audio as Float32Array;
           const sr = Number(msg.samplingRate ?? 24000);
           ensurePlayer().enqueue(pcm, sr);
+          if (!isPreview && pendingTtsGenRef.current === genId) {
+            pendingTtsChunksRef.current = Math.max(
+              0,
+              pendingTtsChunksRef.current - 1,
+            );
+          }
         } else if (msg.type === 'error') {
           const errMsg = String(msg.message ?? 'Kokoro-82M TTS error');
+          pendingTtsChunksRef.current = 0;
           setTtsProgress({
             stage: 'error',
             progress: 0,
@@ -549,13 +578,14 @@ export function useVoicePipeline(): UseVoicePipelineResult {
               pipelineStateRef.current === 'speaking')
           ) {
             setPipelineState(micActiveRef.current ? 'listening' : 'idle');
-            scheduleReopenAsrSession(250);
+            scheduleReopenAsrSession(500);
           }
         }
       };
 
       worker.onerror = (err) => {
         const msg = err.message || 'Kokoro-82M worker failed to start.';
+        pendingTtsChunksRef.current = 0;
         setTtsProgress({ stage: 'error', progress: 0, label: msg, error: msg });
         setErrorMessage(msg);
         if (
@@ -564,7 +594,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
             pipelineStateRef.current === 'speaking')
         ) {
           setPipelineState(micActiveRef.current ? 'listening' : 'idle');
-          scheduleReopenAsrSession(250);
+          scheduleReopenAsrSession(500);
         }
       };
 
@@ -623,9 +653,23 @@ export function useVoicePipeline(): UseVoicePipelineResult {
         return;
       }
 
+      if (pendingTtsGenRef.current !== generationId) {
+        pendingTtsGenRef.current = generationId;
+        pendingTtsChunksRef.current = 0;
+      }
+      pendingTtsChunksRef.current += 1;
+
       void ensureTtsWorker()
         .then((worker) => {
-          if (generationId !== generationIdRef.current) return;
+          if (generationId !== generationIdRef.current) {
+            if (pendingTtsGenRef.current === generationId) {
+              pendingTtsChunksRef.current = Math.max(
+                0,
+                pendingTtsChunksRef.current - 1,
+              );
+            }
+            return;
+          }
           worker.postMessage({
             type: 'speak',
             generationId,
@@ -636,6 +680,12 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           });
         })
         .catch((err) => {
+          if (pendingTtsGenRef.current === generationId) {
+            pendingTtsChunksRef.current = Math.max(
+              0,
+              pendingTtsChunksRef.current - 1,
+            );
+          }
           console.warn('Kokoro synthesis fallback triggered:', err);
           ensurePlayer().speakFallbackWebSpeech(
             clean,
@@ -776,9 +826,13 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           setMessages((prev) => [...prev, assistantMsg]);
         }
 
-        if (!playerRef.current?.isPlaying() && (!settingsRef.current.autoSpeak || chunkIndex === 0)) {
+        if (
+          !playerRef.current?.isPlaying() &&
+          pendingTtsChunksRef.current === 0 &&
+          (!settingsRef.current.autoSpeak || chunkIndex === 0)
+        ) {
           setPipelineState(micActiveRef.current ? 'listening' : 'idle');
-          scheduleReopenAsrSession(250);
+          scheduleReopenAsrSession(500);
         }
       } catch (error) {
         llmStreamingRef.current = false;
@@ -895,6 +949,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
         isAiActive: () =>
           finalizingTurnRef.current ||
           llmStreamingRef.current ||
+          pendingTtsChunksRef.current > 0 ||
           pipelineStateRef.current === 'transcribing' ||
           pipelineStateRef.current === 'thinking' ||
           pipelineStateRef.current === 'speaking' ||
@@ -1021,7 +1076,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
 
   const stopSpeaking = useCallback(() => {
     abortCurrentTurn(micActiveRef.current);
-    scheduleReopenAsrSession(250);
+    scheduleReopenAsrSession(500);
   }, [abortCurrentTurn, scheduleReopenAsrSession]);
 
   const sendTextMessage = useCallback(
