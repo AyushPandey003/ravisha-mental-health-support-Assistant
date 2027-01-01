@@ -102,13 +102,14 @@ export class SentenceChunker {
         }
       }
 
-      // 3. Early prosodic flush for the very first chunk to minimize TTFA
-      if (splitIdx === -1 && !this.emittedFirst && !forceFlush && this.buffer.length >= 50) {
+      // 3. Early prosodic flush on unusually long opening sentences (>130 chars)
+      // while keeping normal 1-sentence openings intact for smooth Kokoro prosody.
+      if (splitIdx === -1 && !this.emittedFirst && !forceFlush && this.buffer.length >= 130) {
         const clauseRegex = /[,;:]\s+| — /g;
         let match: RegExpExecArray | null;
         while ((match = clauseRegex.exec(this.buffer)) !== null) {
           const endPos = match.index + match[0].length;
-          if (endPos >= 48) {
+          if (endPos >= 70) {
             splitIdx = endPos;
             break;
           }

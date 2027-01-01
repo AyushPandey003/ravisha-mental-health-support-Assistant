@@ -70,6 +70,8 @@ export type MoodId =
 
 export type InteractionMode = 'hands-free' | 'push-to-talk';
 
+export type TtsBackend = 'wasm' | 'webgpu';
+
 export type ThemeMode = 'evening' | 'morning';
 
 export type PipelineState =
@@ -133,6 +135,7 @@ export interface UserSettings {
   asrLang: TinyAsrLangCode;
   micDeviceId: string;
   kokoroVoice: KokoroVoiceId;
+  ttsBackend: TtsBackend;
   speakingSpeed: number;
   interactionMode: InteractionMode;
   pauseToleranceMs: number;

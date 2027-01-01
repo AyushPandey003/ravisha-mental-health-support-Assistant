@@ -3,10 +3,10 @@
 import { env } from '@huggingface/transformers';
 import { KokoroTTS } from 'kokoro-js';
 import { KOKORO_MODEL_ID } from '../config/catalog';
-import type { KokoroVoiceId } from '../types';
+import type { KokoroVoiceId, TtsBackend } from '../types';
 
 type WorkerCommand =
-  | { type: 'load' }
+  | { type: 'load'; preferredBackend?: TtsBackend }
   | {
       type: 'speak';
       generationId: number;
@@ -43,7 +43,8 @@ if (!self.crossOriginIsolated && env.backends?.onnx?.wasm) {
 
 let tts: KokoroTTS | null = null;
 let loadPromise: Promise<void> | null = null;
-let currentDevice: 'webgpu' | 'wasm' | null = null;
+let currentDevice: TtsBackend | null = null;
+let preferredBackend: TtsBackend = 'wasm';
 let activeGenerationId = 0;
 let processingQueue = false;
 const queue: QueueItem[] = [];
@@ -61,17 +62,44 @@ async function hasWebGpuAdapter(): Promise<boolean> {
   }
 }
 
+/**
+ * Sanity check for WebGPU ISTFTNet vocoder corruption (NaN/Inf, clipping spikes,
+ * or static/white-noise haze characterized by extreme zero-crossing rate).
+ */
+function isAudioCorrupted(pcm: Float32Array): boolean {
+  if (pcm.length === 0) return true;
+  let maxAbs = 0;
+  let zeroCrossings = 0;
+  let prev = pcm[0];
+  for (let i = 0; i < pcm.length; i++) {
+    const v = pcm[i];
+    if (!Number.isFinite(v)) return true;
+    const abs = Math.abs(v);
+    if (abs > maxAbs) maxAbs = abs;
+    if (i > 0 && ((prev >= 0 && v < 0) || (prev < 0 && v >= 0))) {
+      zeroCrossings++;
+    }
+    prev = v;
+  }
+  if (maxAbs > 4.0) return true;
+  if (pcm.length > 4800 && zeroCrossings / pcm.length > 0.45) return true;
+  return false;
+}
+
 interface ProgressEvent {
   status?: string;
   progress?: number;
   file?: string;
 }
 
-async function ensureLoaded(forceWasm = false): Promise<void> {
-  if (tts && (!forceWasm || currentDevice === 'wasm')) return;
-  if (loadPromise && !forceWasm) return loadPromise;
+async function ensureLoaded(targetBackend?: TtsBackend): Promise<void> {
+  const desired = targetBackend ?? preferredBackend;
+  if (tts && currentDevice === desired) return;
+  if (loadPromise && (!targetBackend || desired === currentDevice)) {
+    return loadPromise;
+  }
 
-  if (forceWasm) {
+  if (tts && currentDevice !== desired) {
     tts = null;
     loadPromise = null;
   }
@@ -97,16 +125,16 @@ async function ensureLoaded(forceWasm = false): Promise<void> {
       }
     };
 
-    const webgpuAvailable = !forceWasm && (await hasWebGpuAdapter());
-    let device: 'webgpu' | 'wasm' = 'wasm';
+    const tryWebGpu = desired === 'webgpu' && (await hasWebGpuAdapter());
+    let device: TtsBackend = 'wasm';
 
-    if (webgpuAvailable) {
+    if (tryWebGpu) {
       try {
         ctx.postMessage({
           type: 'progress',
           stage: 'loading',
           progress: 10,
-          label: 'Initializing Kokoro-82M on WebGPU...',
+          label: 'Initializing Kokoro-82M on WebGPU (fp32)...',
         });
         tts = await KokoroTTS.from_pretrained(KOKORO_MODEL_ID, {
           dtype: 'fp32',
@@ -115,7 +143,7 @@ async function ensureLoaded(forceWasm = false): Promise<void> {
         });
         device = 'webgpu';
       } catch {
-        // Gracefully fall back to quantized WASM if WebGPU compilation fails.
+        // Gracefully fall back to crystal-clear quantized WASM.
         tts = null;
       }
     }
@@ -125,7 +153,7 @@ async function ensureLoaded(forceWasm = false): Promise<void> {
         type: 'progress',
         stage: 'loading',
         progress: 12,
-        label: 'Initializing Kokoro-82M on WebAssembly (q8)...',
+        label: 'Initializing Kokoro-82M on WASM Studio (q8)...',
       });
       tts = await KokoroTTS.from_pretrained(KOKORO_MODEL_ID, {
         dtype: 'q8',
@@ -150,6 +178,42 @@ async function ensureLoaded(forceWasm = false): Promise<void> {
   }
 }
 
+async function synthesizeItem(
+  item: QueueItem,
+): Promise<{ pcm: Float32Array; samplingRate: number }> {
+  if (!tts) {
+    throw new Error('Kokoro-82M model is not loaded.');
+  }
+
+  let result = await tts.generate(item.text, {
+    voice: item.voice,
+    speed: item.speed,
+  });
+  let pcm =
+    result.audio instanceof Float32Array
+      ? result.audio.slice()
+      : new Float32Array(result.audio);
+
+  // If WebGPU outputs corrupted/hazy static, automatically switch to WASM q8 and re-synthesize.
+  if (currentDevice === 'webgpu' && isAudioCorrupted(pcm)) {
+    preferredBackend = 'wasm';
+    await ensureLoaded('wasm');
+    if (!tts) {
+      throw new Error('Kokoro-82M WASM fallback failed to initialize.');
+    }
+    result = await tts.generate(item.text, {
+      voice: item.voice,
+      speed: item.speed,
+    });
+    pcm =
+      result.audio instanceof Float32Array
+        ? result.audio.slice()
+        : new Float32Array(result.audio);
+  }
+
+  return { pcm, samplingRate: result.sampling_rate };
+}
+
 async function drainQueue(): Promise<void> {
   if (processingQueue) return;
   processingQueue = true;
@@ -169,21 +233,15 @@ async function drainQueue(): Promise<void> {
       }
 
       const start = performance.now();
-      let result: Awaited<ReturnType<KokoroTTS['generate']>>;
+      let synth: { pcm: Float32Array; samplingRate: number };
       try {
-        result = await tts.generate(item.text, {
-          voice: item.voice,
-          speed: item.speed,
-        });
+        synth = await synthesizeItem(item);
       } catch (genErr) {
         if (currentDevice === 'webgpu') {
-          // Runtime WebGPU failure on first inference: retry once on WASM (q8).
-          await ensureLoaded(true);
+          preferredBackend = 'wasm';
+          await ensureLoaded('wasm');
           if (!tts) throw genErr;
-          result = await tts.generate(item.text, {
-            voice: item.voice,
-            speed: item.speed,
-          });
+          synth = await synthesizeItem(item);
         } else {
           throw genErr;
         }
@@ -193,23 +251,19 @@ async function drainQueue(): Promise<void> {
         continue;
       }
 
-      const raw = result.audio;
-      const pcm =
-        raw instanceof Float32Array ? raw.slice() : new Float32Array(raw);
       const latencyMs = Math.round(performance.now() - start);
-
       ctx.postMessage(
         {
           type: 'audio',
           generationId: item.generationId,
           chunkIndex: item.chunkIndex,
           text: item.text,
-          audio: pcm,
-          samplingRate: result.sampling_rate,
+          audio: synth.pcm,
+          samplingRate: synth.samplingRate,
           latencyMs,
           isPreview: Boolean(item.isPreview),
         },
-        [pcm.buffer],
+        [synth.pcm.buffer],
       );
     }
   } catch (error) {
@@ -225,7 +279,10 @@ ctx.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
   try {
     if (msg.type === 'load') {
-      await ensureLoaded();
+      if (msg.preferredBackend) {
+        preferredBackend = msg.preferredBackend;
+      }
+      await ensureLoaded(preferredBackend);
       return;
     }
 

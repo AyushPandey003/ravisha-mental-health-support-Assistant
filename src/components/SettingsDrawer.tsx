@@ -294,6 +294,49 @@ export function SettingsDrawer({
           </div>
 
           <div className="mt-4">
+            <span className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+              Voice Engine
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  {
+                    id: 'wasm',
+                    label: 'WASM Studio',
+                    hint: 'Crisp & artifact-free (recommended)',
+                  },
+                  {
+                    id: 'webgpu',
+                    label: 'WebGPU',
+                    hint: 'Experimental · faster on dGPU',
+                  },
+                ] as const
+              ).map((engine) => {
+                const selected = settings.ttsBackend === engine.id;
+                return (
+                  <button
+                    key={engine.id}
+                    type="button"
+                    onClick={() => onUpdate({ ttsBackend: engine.id })}
+                    className={`cursor-pointer rounded-xl border p-2.5 text-left transition ${
+                      selected
+                        ? 'border-[var(--border-strong)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]/50'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      {engine.label}
+                    </div>
+                    <p className="mt-0.5 text-[10px] leading-snug text-[var(--text-muted)]">
+                      {engine.hint}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="mt-4">
             <div className="mb-1 flex justify-between text-xs text-[var(--text-secondary)]">
               <span>Speaking Speed</span>
               <span className="font-mono text-[var(--text-primary)]">

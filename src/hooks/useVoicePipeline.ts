@@ -586,7 +586,10 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           }
         };
         worker.addEventListener('message', onReady);
-        worker.postMessage({ type: 'load' });
+        worker.postMessage({
+          type: 'load',
+          preferredBackend: settingsRef.current.ttsBackend,
+        });
       });
     }
 
@@ -1100,6 +1103,27 @@ export function useVoicePipeline(): UseVoicePipelineResult {
             setMicActive(false);
             micActiveRef.current = false;
             setPipelineState('error');
+          });
+        }
+        // Reload Kokoro-82M worker cleanly when user switches WASM Studio vs WebGPU.
+        if (
+          partial.ttsBackend &&
+          partial.ttsBackend !== prev.ttsBackend &&
+          ttsWorkerRef.current
+        ) {
+          ttsReadyRef.current = false;
+          ttsInitPromiseRef.current = null;
+          setTtsProgress({
+            stage: 'loading',
+            progress: 10,
+            label:
+              partial.ttsBackend === 'webgpu'
+                ? 'Switching Kokoro-82M to WebGPU (fp32)...'
+                : 'Switching Kokoro-82M to WASM Studio (q8)...',
+          });
+          ttsWorkerRef.current.postMessage({
+            type: 'load',
+            preferredBackend: partial.ttsBackend,
           });
         }
         return next;

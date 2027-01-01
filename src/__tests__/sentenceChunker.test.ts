@@ -22,19 +22,30 @@ describe('SentenceChunker', () => {
     expect(out1).toEqual(['Talking to Dr. Patel next week might help.']);
   });
 
-  it('performs early prosodic flush on the first clause for low TTFA', () => {
+  it('keeps normal opening sentences unbroken across commas for smooth prosody', () => {
+    const chunker = new SentenceChunker();
+    const out = chunker.push(
+      'I hear how heavy today has felt for you, and I want you to know ',
+    );
+    expect(out).toEqual([]);
+    expect(chunker.flush()).toEqual([
+      'I hear how heavy today has felt for you, and I want you to know',
+    ]);
+  });
+
+  it('performs early prosodic flush only on very long (>=130 char) opening sentences', () => {
     const chunker = new SentenceChunker();
     const first = chunker.push(
-      'I can hear how heavy and exhausting today has felt for you, and I want you to know ',
+      'I can truly hear how heavy, overwhelming, and deeply exhausting this entire week has felt for your mind and body, and I want to remind you gently ',
     );
     expect(first).toEqual([
-      'I can hear how heavy and exhausting today has felt for you,',
+      'I can truly hear how heavy, overwhelming, and deeply exhausting this entire week has felt for your mind and body,',
     ]);
     // Second chunk waits for full sentence boundary
-    const second = chunker.push('that you are safe to slow down here, right now, ');
+    const second = chunker.push('that you are completely safe to slow down here, right now, ');
     expect(second).toEqual([]);
     expect(chunker.flush()).toEqual([
-      'and I want you to know that you are safe to slow down here, right now,',
+      'and I want to remind you gently that you are completely safe to slow down here, right now,',
     ]);
   });
 

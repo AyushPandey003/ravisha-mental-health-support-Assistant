@@ -42,20 +42,43 @@ export class AudioQueuePlayer {
       void ctx.resume();
     }
 
-    // Apply subtle 8 ms fade-in / fade-out to avoid audible pops between chunks.
-    const faded = pcm.slice();
-    const fadeSamples = Math.min(
-      Math.floor(samplingRate * 0.008),
-      Math.floor(faded.length / 4),
-    );
-    for (let i = 0; i < fadeSamples; i++) {
-      const ramp = i / Math.max(1, fadeSamples);
-      faded[i] *= ramp;
-      faded[faded.length - 1 - i] *= ramp;
+    // Condition waveform: scrub non-finite values, remove DC offset, limit peaks,
+    // and apply smooth 12 ms raised-cosine (Hann) edge fades for click-free audio.
+    const cleaned = new Float32Array(pcm.length);
+    let mean = 0;
+    for (let i = 0; i < pcm.length; i++) {
+      const v = Number.isFinite(pcm[i]) ? pcm[i] : 0;
+      cleaned[i] = v;
+      mean += v;
+    }
+    mean /= Math.max(1, cleaned.length);
+
+    let maxAbs = 0;
+    for (let i = 0; i < cleaned.length; i++) {
+      cleaned[i] -= mean;
+      const abs = Math.abs(cleaned[i]);
+      if (abs > maxAbs) maxAbs = abs;
     }
 
-    const buffer = ctx.createBuffer(1, faded.length, samplingRate);
-    buffer.copyToChannel(faded, 0);
+    if (maxAbs > 0.94) {
+      const scale = 0.94 / maxAbs;
+      for (let i = 0; i < cleaned.length; i++) {
+        cleaned[i] *= scale;
+      }
+    }
+
+    const fadeSamples = Math.min(
+      Math.floor(samplingRate * 0.012),
+      Math.floor(cleaned.length / 4),
+    );
+    for (let i = 0; i < fadeSamples; i++) {
+      const ramp = 0.5 * (1 - Math.cos((Math.PI * i) / Math.max(1, fadeSamples)));
+      cleaned[i] *= ramp;
+      cleaned[cleaned.length - 1 - i] *= ramp;
+    }
+
+    const buffer = ctx.createBuffer(1, cleaned.length, samplingRate);
+    buffer.copyToChannel(cleaned, 0);
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
