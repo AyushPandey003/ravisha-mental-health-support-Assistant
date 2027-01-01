@@ -53,12 +53,15 @@ export function extractGeminiSseText(data: string): string {
   try {
     const parsed = JSON.parse(data) as {
       candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
       }>;
     };
     const parts = parsed.candidates?.[0]?.content?.parts;
     if (!parts) return '';
-    return parts.map((p) => p.text ?? '').join('');
+    return parts
+      .filter((p) => !p.thought)
+      .map((p) => p.text ?? '')
+      .join('');
   } catch {
     return '';
   }
@@ -173,6 +176,14 @@ export async function streamChatCompletion(
       parts: [{ text: m.content }],
     }));
 
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0.75,
+      maxOutputTokens: 512,
+    };
+    if (model.includes('2.5')) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -180,10 +191,7 @@ export async function streamChatCompletion(
       body: JSON.stringify({
         system_instruction: { parts: [{ text: systemPrompt }] },
         contents,
-        generationConfig: {
-          temperature: 0.75,
-          maxOutputTokens: 280,
-        },
+        generationConfig,
       }),
     });
 
@@ -194,7 +202,18 @@ export async function streamChatCompletion(
       );
     }
 
-    return readSseStream(response, extractGeminiSseText, emitDelta, signal);
+    const text = await readSseStream(
+      response,
+      extractGeminiSseText,
+      emitDelta,
+      signal,
+    );
+    if (!signal.aborted && !text.trim()) {
+      throw new Error(
+        'AI Brain returned an empty reply. Check your model or API quota and try again.',
+      );
+    }
+    return text;
   }
 
   // OpenAI-compatible SSE streaming (Groq, OpenAI, OpenRouter, or custom URL).
@@ -223,7 +242,7 @@ export async function streamChatCompletion(
       model,
       stream: true,
       temperature: 0.75,
-      max_tokens: 280,
+      max_tokens: 512,
       messages: [
         { role: 'system', content: systemPrompt },
         ...recentHistory.map((m) => ({ role: m.role, content: m.content })),
@@ -238,7 +257,18 @@ export async function streamChatCompletion(
     );
   }
 
-  return readSseStream(response, extractOpenAiSseText, emitDelta, signal);
+  const text = await readSseStream(
+    response,
+    extractOpenAiSseText,
+    emitDelta,
+    signal,
+  );
+  if (!signal.aborted && !text.trim()) {
+    throw new Error(
+      'AI Brain returned an empty reply. Check your model or API quota and try again.',
+    );
+  }
+  return text;
 }
 
 export async function verifyApiKey(
@@ -260,13 +290,19 @@ export async function verifyApiKey(
         getProviderPreset('gemini').baseUrl;
       const model = config.model.trim() || getProviderPreset('gemini').defaultModel;
       const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const verifyGenConfig: Record<string, unknown> = {
+        maxOutputTokens: 32,
+      };
+      if (model.includes('2.5')) {
+        verifyGenConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
-          generationConfig: { maxOutputTokens: 8 },
+          generationConfig: verifyGenConfig,
         }),
       });
       if (!res.ok) {

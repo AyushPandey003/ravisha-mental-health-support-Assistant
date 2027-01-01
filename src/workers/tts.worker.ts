@@ -43,6 +43,7 @@ if (!self.crossOriginIsolated && env.backends?.onnx?.wasm) {
 
 let tts: KokoroTTS | null = null;
 let loadPromise: Promise<void> | null = null;
+let currentDevice: 'webgpu' | 'wasm' | null = null;
 let activeGenerationId = 0;
 let processingQueue = false;
 const queue: QueueItem[] = [];
@@ -66,9 +67,14 @@ interface ProgressEvent {
   file?: string;
 }
 
-async function ensureLoaded(): Promise<void> {
-  if (tts) return;
-  if (loadPromise) return loadPromise;
+async function ensureLoaded(forceWasm = false): Promise<void> {
+  if (tts && (!forceWasm || currentDevice === 'wasm')) return;
+  if (loadPromise && !forceWasm) return loadPromise;
+
+  if (forceWasm) {
+    tts = null;
+    loadPromise = null;
+  }
 
   loadPromise = (async () => {
     const progressCallback = (info: ProgressEvent) => {
@@ -91,7 +97,7 @@ async function ensureLoaded(): Promise<void> {
       }
     };
 
-    const webgpuAvailable = await hasWebGpuAdapter();
+    const webgpuAvailable = !forceWasm && (await hasWebGpuAdapter());
     let device: 'webgpu' | 'wasm' = 'wasm';
 
     if (webgpuAvailable) {
@@ -129,6 +135,7 @@ async function ensureLoaded(): Promise<void> {
       device = 'wasm';
     }
 
+    currentDevice = device;
     ctx.postMessage({
       type: 'ready',
       device,
@@ -162,10 +169,25 @@ async function drainQueue(): Promise<void> {
       }
 
       const start = performance.now();
-      const result = await tts.generate(item.text, {
-        voice: item.voice,
-        speed: item.speed,
-      });
+      let result: Awaited<ReturnType<KokoroTTS['generate']>>;
+      try {
+        result = await tts.generate(item.text, {
+          voice: item.voice,
+          speed: item.speed,
+        });
+      } catch (genErr) {
+        if (currentDevice === 'webgpu') {
+          // Runtime WebGPU failure on first inference: retry once on WASM (q8).
+          await ensureLoaded(true);
+          if (!tts) throw genErr;
+          result = await tts.generate(item.text, {
+            voice: item.voice,
+            speed: item.speed,
+          });
+        } else {
+          throw genErr;
+        }
+      }
 
       if (!item.isPreview && item.generationId !== activeGenerationId) {
         continue;

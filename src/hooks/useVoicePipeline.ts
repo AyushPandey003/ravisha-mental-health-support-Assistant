@@ -225,6 +225,10 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     createEmptyTranscriptState(),
   );
   const activeSessionStartedRef = useRef(false);
+  const finalizingTurnRef = useRef(false);
+  const hasSpeechTextRef = useRef(false);
+  const endOfTurnTimerRef = useRef<number | null>(null);
+  const reopenSessionTimerRef = useRef<number | null>(null);
   const generationIdRef = useRef(0);
   const llmAbortRef = useRef<AbortController | null>(null);
   const llmStreamingRef = useRef(false);
@@ -234,19 +238,48 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   const handleUserTurnRef = useRef<(text: string, asrMs: number | null) => Promise<void>>(
     async () => {},
   );
+  const finishAsrSessionRef = useRef<() => Promise<void>>(async () => {});
+  const startNewAsrSessionRef = useRef<() => void>(() => {});
+
+  const clearTurnTimers = useCallback(() => {
+    if (endOfTurnTimerRef.current !== null) {
+      window.clearTimeout(endOfTurnTimerRef.current);
+      endOfTurnTimerRef.current = null;
+    }
+    if (reopenSessionTimerRef.current !== null) {
+      window.clearTimeout(reopenSessionTimerRef.current);
+      reopenSessionTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleReopenAsrSession = useCallback(
+    (delayMs = 250) => {
+      if (reopenSessionTimerRef.current !== null) {
+        window.clearTimeout(reopenSessionTimerRef.current);
+      }
+      reopenSessionTimerRef.current = window.setTimeout(() => {
+        reopenSessionTimerRef.current = null;
+        if (
+          micActiveRef.current &&
+          settingsRef.current.interactionMode === 'hands-free' &&
+          !llmStreamingRef.current &&
+          !playerRef.current?.isPlaying() &&
+          !finalizingTurnRef.current
+        ) {
+          startNewAsrSessionRef.current();
+        }
+      }, delayMs);
+    },
+    [],
+  );
 
   // Sync VoiceCapture options dynamically when settings change.
   useEffect(() => {
     captureRef.current?.updateOptions({
       mode: settings.interactionMode,
-      pauseToleranceMs: settings.pauseToleranceMs,
       bargeInEnabled: settings.bargeInEnabled,
     });
-  }, [
-    settings.interactionMode,
-    settings.pauseToleranceMs,
-    settings.bargeInEnabled,
-  ]);
+  }, [settings.interactionMode, settings.bargeInEnabled]);
 
   const ensurePlayer = useCallback((): AudioQueuePlayer => {
     if (!playerRef.current) {
@@ -255,6 +288,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           setPreviewingVoice(false);
           if (!llmStreamingRef.current) {
             setPipelineState(micActiveRef.current ? 'listening' : 'idle');
+            scheduleReopenAsrSession(250);
           }
         } else {
           setPipelineState('speaking');
@@ -262,7 +296,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
       });
     }
     return playerRef.current;
-  }, []);
+  }, [scheduleReopenAsrSession]);
 
   const abortCurrentTurn = useCallback(
     (keepListeningState = false) => {
@@ -335,11 +369,37 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           pendingModelLoadersRef.current.delete(file);
         } else if (msg.type === 'events') {
           const events = msg.events as TinyAsrEvent[];
+          const prevText = getTranscriptText(transcriptStateRef.current, true);
           transcriptStateRef.current = applyTinyAsrEvents(
             transcriptStateRef.current,
             events,
           );
-          setLiveUserCaption(getTranscriptText(transcriptStateRef.current, true));
+          const nextText = getTranscriptText(transcriptStateRef.current, true);
+          const hasCommitOrReplace = events.some(
+            (e) => e.type === 'commit' || e.type === 'replace',
+          );
+
+          if (nextText) {
+            setLiveUserCaption(nextText);
+            hasSpeechTextRef.current = true;
+            if (
+              settingsRef.current.interactionMode === 'hands-free' &&
+              (nextText !== prevText || hasCommitOrReplace)
+            ) {
+              if (endOfTurnTimerRef.current !== null) {
+                window.clearTimeout(endOfTurnTimerRef.current);
+              }
+              const waitMs = hasCommitOrReplace
+                ? Math.min(650, settingsRef.current.pauseToleranceMs)
+                : settingsRef.current.pauseToleranceMs;
+              endOfTurnTimerRef.current = window.setTimeout(() => {
+                endOfTurnTimerRef.current = null;
+                if (hasSpeechTextRef.current && activeSessionStartedRef.current) {
+                  void finishAsrSessionRef.current();
+                }
+              }, waitMs);
+            }
+          }
         } else if (msg.type === 'finished') {
           const requestId = String(msg.requestId);
           const resolver = pendingFinishRef.current.get(requestId);
@@ -478,6 +538,14 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           });
           setPreviewingVoice(false);
           setErrorMessage(errMsg);
+          if (
+            !llmStreamingRef.current &&
+            (pipelineStateRef.current === 'thinking' ||
+              pipelineStateRef.current === 'speaking')
+          ) {
+            setPipelineState(micActiveRef.current ? 'listening' : 'idle');
+            scheduleReopenAsrSession(250);
+          }
         }
       };
 
@@ -485,6 +553,14 @@ export function useVoicePipeline(): UseVoicePipelineResult {
         const msg = err.message || 'Kokoro-82M worker failed to start.';
         setTtsProgress({ stage: 'error', progress: 0, label: msg, error: msg });
         setErrorMessage(msg);
+        if (
+          !llmStreamingRef.current &&
+          (pipelineStateRef.current === 'thinking' ||
+            pipelineStateRef.current === 'speaking')
+        ) {
+          setPipelineState(micActiveRef.current ? 'listening' : 'idle');
+          scheduleReopenAsrSession(250);
+        }
       };
 
       ttsWorkerRef.current = worker;
@@ -511,7 +587,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
 
     await ttsInitPromiseRef.current;
     return ttsWorkerRef.current!;
-  }, [ensurePlayer]);
+  }, [ensurePlayer, scheduleReopenAsrSession]);
 
   const speakChunk = useCallback(
     (
@@ -692,8 +768,9 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           setMessages((prev) => [...prev, assistantMsg]);
         }
 
-        if (!playerRef.current?.isPlaying() && chunkIndex === 0) {
+        if (!playerRef.current?.isPlaying() && (!settingsRef.current.autoSpeak || chunkIndex === 0)) {
           setPipelineState(micActiveRef.current ? 'listening' : 'idle');
+          scheduleReopenAsrSession(250);
         }
       } catch (error) {
         llmStreamingRef.current = false;
@@ -705,13 +782,14 @@ export function useVoicePipeline(): UseVoicePipelineResult {
         setErrorMessage(message);
         setLiveAssistantCaption('');
         setPipelineState(micActiveRef.current ? 'listening' : 'idle');
+        scheduleReopenAsrSession(250);
       } finally {
         if (llmAbortRef.current === controller) {
           llmAbortRef.current = null;
         }
       }
     },
-    [abortCurrentTurn, speakChunk],
+    [abortCurrentTurn, scheduleReopenAsrSession, speakChunk],
   );
 
   useEffect(() => {
@@ -723,7 +801,12 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     if (!worker || !asrReadyRef.current) return;
     const langOpt = getAsrLanguageOption(settingsRef.current.asrLang);
     if (!loadedAsrFilesRef.current.has(langOpt.file)) return;
+    if (endOfTurnTimerRef.current !== null) {
+      window.clearTimeout(endOfTurnTimerRef.current);
+      endOfTurnTimerRef.current = null;
+    }
     transcriptStateRef.current = createEmptyTranscriptState();
+    hasSpeechTextRef.current = false;
     setLiveUserCaption('');
     worker.postMessage({
       type: 'startSession',
@@ -733,48 +816,86 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     activeSessionStartedRef.current = true;
   }, []);
 
+  useEffect(() => {
+    startNewAsrSessionRef.current = startNewAsrSession;
+  }, [startNewAsrSession]);
+
   const finishAsrSessionAndRespond = useCallback(async () => {
-    if (!activeSessionStartedRef.current || !asrWorkerRef.current) return;
+    if (
+      finalizingTurnRef.current ||
+      !activeSessionStartedRef.current ||
+      !asrWorkerRef.current
+    ) {
+      return;
+    }
+    if (endOfTurnTimerRef.current !== null) {
+      window.clearTimeout(endOfTurnTimerRef.current);
+      endOfTurnTimerRef.current = null;
+    }
+
+    finalizingTurnRef.current = true;
     activeSessionStartedRef.current = false;
+    const cachedText = getTranscriptText(transcriptStateRef.current, true);
     setPipelineState('transcribing');
 
-    const requestId = createId();
-    const { events, latencyMs } = await new Promise<{
-      events: TinyAsrEvent[];
-      latencyMs: number;
-    }>((resolve) => {
-      pendingFinishRef.current.set(requestId, resolve);
-      asrWorkerRef.current!.postMessage({ type: 'finishSession', requestId });
-    });
+    try {
+      const requestId = createId();
+      const { events, latencyMs } = await new Promise<{
+        events: TinyAsrEvent[];
+        latencyMs: number;
+      }>((resolve) => {
+        pendingFinishRef.current.set(requestId, resolve);
+        asrWorkerRef.current!.postMessage({ type: 'finishSession', requestId });
+      });
 
-    transcriptStateRef.current = applyTinyAsrEvents(
-      transcriptStateRef.current,
-      events,
-    );
-    const finalText = getTranscriptText(transcriptStateRef.current, true);
-    transcriptStateRef.current = createEmptyTranscriptState();
+      transcriptStateRef.current = applyTinyAsrEvents(
+        transcriptStateRef.current,
+        events,
+      );
+      const finalText =
+        getTranscriptText(transcriptStateRef.current, true) || cachedText;
+      transcriptStateRef.current = createEmptyTranscriptState();
+      hasSpeechTextRef.current = false;
 
-    await handleUserTurnRef.current(finalText, latencyMs);
+      if (!finalText.trim()) {
+        setPipelineState(micActiveRef.current ? 'listening' : 'idle');
+        if (
+          micActiveRef.current &&
+          settingsRef.current.interactionMode === 'hands-free'
+        ) {
+          startNewAsrSessionRef.current();
+        }
+        return;
+      }
+
+      await handleUserTurnRef.current(finalText, latencyMs);
+    } finally {
+      finalizingTurnRef.current = false;
+    }
   }, []);
+
+  useEffect(() => {
+    finishAsrSessionRef.current = finishAsrSessionAndRespond;
+  }, [finishAsrSessionAndRespond]);
 
   const ensureCapture = useCallback((): VoiceCapture => {
     if (!captureRef.current) {
       captureRef.current = new VoiceCapture({
         mode: settingsRef.current.interactionMode,
-        pauseToleranceMs: settingsRef.current.pauseToleranceMs,
         bargeInEnabled: settingsRef.current.bargeInEnabled,
         isAiActive: () =>
-          pipelineStateRef.current === 'speaking' ||
+          finalizingTurnRef.current ||
+          llmStreamingRef.current ||
+          pipelineStateRef.current === 'transcribing' ||
           pipelineStateRef.current === 'thinking' ||
+          pipelineStateRef.current === 'speaking' ||
           Boolean(playerRef.current?.isPlaying()),
         onLevel: (level) => {
           micLevelRef.current = level;
         },
-        onSpeechStart: (isBargeIn) => {
-          if (isBargeIn) {
-            abortCurrentTurn(true);
-          }
-          startNewAsrSession();
+        onBargeIn: () => {
+          abortCurrentTurn(true);
+          startNewAsrSessionRef.current();
           setPipelineState('listening');
         },
         onChunk: (pcm) => {
@@ -784,12 +905,12 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           ]);
         },
         onUtteranceEnd: () => {
-          void finishAsrSessionAndRespond();
+          void finishAsrSessionRef.current();
         },
       });
     }
     return captureRef.current;
-  }, [abortCurrentTurn, finishAsrSessionAndRespond, startNewAsrSession]);
+  }, [abortCurrentTurn]);
 
   const preloadModels = useCallback(async () => {
     setErrorMessage(null);
@@ -813,9 +934,12 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     await ensurePlayer().unlock();
 
     if (micActiveRef.current) {
+      clearTurnTimers();
       captureRef.current?.stop();
       asrWorkerRef.current?.postMessage({ type: 'abortSession' });
       activeSessionStartedRef.current = false;
+      finalizingTurnRef.current = false;
+      hasSpeechTextRef.current = false;
       micLevelRef.current = 0;
       setMicActive(false);
       setIsHoldingPtt(false);
@@ -835,7 +959,11 @@ export function useVoicePipeline(): UseVoicePipelineResult {
       }
       await ensureCapture().start();
       setMicActive(true);
+      micActiveRef.current = true;
       setPipelineState('listening');
+      if (settingsRef.current.interactionMode === 'hands-free') {
+        startNewAsrSession();
+      }
     } catch (error) {
       const msg =
         error instanceof Error
@@ -843,9 +971,17 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           : 'Could not start voice pipeline.';
       setErrorMessage(msg);
       setMicActive(false);
+      micActiveRef.current = false;
       setPipelineState('error');
     }
-  }, [ensureAsrLanguageLoaded, ensureCapture, ensurePlayer, ensureTtsWorker]);
+  }, [
+    clearTurnTimers,
+    ensureAsrLanguageLoaded,
+    ensureCapture,
+    ensurePlayer,
+    ensureTtsWorker,
+    startNewAsrSession,
+  ]);
 
   const startPtt = useCallback(async () => {
     await ensurePlayer().unlock();
@@ -854,8 +990,9 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     }
     if (!micActiveRef.current) return;
     setIsHoldingPtt(true);
+    startNewAsrSession();
     captureRef.current?.startPushToTalk();
-  }, [ensurePlayer, toggleListening]);
+  }, [ensurePlayer, startNewAsrSession, toggleListening]);
 
   const stopPtt = useCallback(() => {
     if (!isHoldingPtt) return;
@@ -865,7 +1002,8 @@ export function useVoicePipeline(): UseVoicePipelineResult {
 
   const stopSpeaking = useCallback(() => {
     abortCurrentTurn(micActiveRef.current);
-  }, [abortCurrentTurn]);
+    scheduleReopenAsrSession(250);
+  }, [abortCurrentTurn, scheduleReopenAsrSession]);
 
   const sendTextMessage = useCallback(
     async (text: string) => {
@@ -1012,13 +1150,14 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   // Cleanup on unmount.
   useEffect(() => {
     return () => {
+      clearTurnTimers();
       captureRef.current?.stop();
       playerRef.current?.dispose();
       llmAbortRef.current?.abort();
       asrWorkerRef.current?.terminate();
       ttsWorkerRef.current?.terminate();
     };
-  }, []);
+  }, [clearTurnTimers]);
 
   return {
     pipelineState,

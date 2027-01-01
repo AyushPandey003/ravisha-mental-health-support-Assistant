@@ -341,7 +341,7 @@ export function SettingsDrawer({
                 Barge-In Interruption
               </span>
               <span className="text-[10px] text-[var(--text-muted)]">
-                Speak anytime to gently pause Ravisha and take the floor
+                Speak to interrupt Ravisha (best with headphones)
               </span>
             </div>
             <input

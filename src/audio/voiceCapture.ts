@@ -2,18 +2,15 @@ import type { InteractionMode } from '../types';
 
 export interface VoiceCaptureOptions {
   mode: InteractionMode;
-  pauseToleranceMs: number;
   bargeInEnabled: boolean;
   isAiActive: () => boolean;
   onLevel: (level: number) => void;
   onChunk: (pcm16k: Float32Array) => void;
-  onSpeechStart: (isBargeIn: boolean) => void;
+  onBargeIn: () => void;
   onUtteranceEnd: () => void;
 }
 
-const PRE_BUFFER_CHUNKS = 9; // ~360 ms pre-speech context so opening syllables aren't clipped
-const MIN_SPEECH_CHUNKS = 4; // ~160 ms sustained speech before confirming utterance start
-const MAX_UTTERANCE_MS = 30000;
+const MIN_BARGE_IN_CHUNKS = 7; // ~280 ms sustained loud speech to barge in
 
 // Inline Blob AudioWorklet (mirrors TinyASR's official 3-tap anti-alias resampler to 16 kHz / 40 ms).
 const WORKLET_SOURCE = `
@@ -94,16 +91,13 @@ export class VoiceCapture {
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private silentGain: GainNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
   private workletUrl: string | null = null;
 
   private active = false;
-  private inSpeech = false;
   private noiseFloor = 0.008;
-  private consecutiveSpeechChunks = 0;
-  private silenceStartedAt = 0;
-  private utteranceStartedAt = 0;
-  private preBuffer: Float32Array[] = [];
+  private consecutiveBargeInChunks = 0;
   private pttRecording = false;
   private scriptAccumulator: number[] = [];
 
@@ -143,6 +137,9 @@ export class VoiceCapture {
     }
 
     this.sourceNode = this.audioCtx.createMediaStreamSource(this.stream);
+    this.silentGain = this.audioCtx.createGain();
+    this.silentGain.gain.value = 0;
+    this.silentGain.connect(this.audioCtx.destination);
 
     if (this.audioCtx.audioWorklet) {
       try {
@@ -154,7 +151,9 @@ export class VoiceCapture {
         this.workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
           this.handleChunk(ev.data);
         };
+        // Route through a silent gain node so Chromium/Edge never suspend the worklet.
         this.sourceNode.connect(this.workletNode);
+        this.workletNode.connect(this.silentGain);
       } catch {
         this.attachScriptProcessorFallback();
       }
@@ -163,11 +162,12 @@ export class VoiceCapture {
     }
 
     this.active = true;
-    this.resetVadState();
+    this.consecutiveBargeInChunks = 0;
+    this.scriptAccumulator = [];
   }
 
   private attachScriptProcessorFallback(): void {
-    if (!this.audioCtx || !this.sourceNode) return;
+    if (!this.audioCtx || !this.sourceNode || !this.silentGain) return;
     const processor = this.audioCtx.createScriptProcessor(2048, 1, 1);
     const nativeRate = this.audioCtx.sampleRate;
     processor.onaudioprocess = (ev) => {
@@ -183,33 +183,35 @@ export class VoiceCapture {
       }
     };
     this.sourceNode.connect(processor);
-    processor.connect(this.audioCtx.destination);
+    processor.connect(this.silentGain);
     this.scriptNode = processor;
   }
 
   startPushToTalk(): void {
     this.pttRecording = true;
-    this.inSpeech = true;
-    this.utteranceStartedAt = performance.now();
-    this.opts.onSpeechStart(this.opts.isAiActive());
+    if (this.opts.isAiActive()) {
+      this.opts.onBargeIn();
+    }
   }
 
   stopPushToTalk(): void {
     if (!this.pttRecording) return;
     this.pttRecording = false;
-    this.inSpeech = false;
     this.opts.onUtteranceEnd();
   }
 
   stop(): void {
     this.active = false;
     this.pttRecording = false;
-    this.resetVadState();
+    this.consecutiveBargeInChunks = 0;
+    this.scriptAccumulator = [];
 
     this.workletNode?.disconnect();
     this.workletNode = null;
     this.scriptNode?.disconnect();
     this.scriptNode = null;
+    this.silentGain?.disconnect();
+    this.silentGain = null;
     this.sourceNode?.disconnect();
     this.sourceNode = null;
 
@@ -227,24 +229,14 @@ export class VoiceCapture {
     }
   }
 
-  private resetVadState(): void {
-    this.inSpeech = false;
-    this.consecutiveSpeechChunks = 0;
-    this.silenceStartedAt = 0;
-    this.utteranceStartedAt = 0;
-    this.preBuffer = [];
-    this.scriptAccumulator = [];
-  }
-
   private handleChunk(chunk: Float32Array): void {
     if (!this.active) return;
 
     const rms = computeRms(chunk);
-    // Normalize energy for smooth Orb visuals (0..1).
     const normalizedLevel = Math.min(1, rms * 10);
     this.opts.onLevel(normalizedLevel);
 
-    // Push-to-talk mode streams directly while held/toggled.
+    // Push-to-talk mode streams directly while held.
     if (this.opts.mode === 'push-to-talk') {
       if (this.pttRecording) {
         this.opts.onChunk(chunk);
@@ -253,72 +245,33 @@ export class VoiceCapture {
     }
 
     const aiActive = this.opts.isAiActive();
-    // Elevated threshold when Ravisha is speaking reduces speaker-echo false barge-ins.
-    const speechThreshold = aiActive
-      ? Math.max(0.055, this.noiseFloor * 4.5)
-      : Math.max(0.018, this.noiseFloor * 2.7);
-    const silenceThreshold = Math.max(0.012, this.noiseFloor * 1.9);
-
-    const now = performance.now();
-
-    if (!this.inSpeech) {
-      if (rms < speechThreshold * 0.85) {
-        this.noiseFloor = this.noiseFloor * 0.96 + rms * 0.04;
+    if (aiActive) {
+      // Do not feed Ravisha's own speaker output into TinyASR.
+      // Only trigger barge-in when explicitly enabled and sustained loud speech is heard.
+      if (!this.opts.bargeInEnabled) {
+        this.consecutiveBargeInChunks = 0;
+        return;
       }
-
-      this.preBuffer.push(chunk);
-      if (this.preBuffer.length > PRE_BUFFER_CHUNKS) {
-        this.preBuffer.shift();
-      }
-
-      if (rms >= speechThreshold) {
-        if (aiActive && !this.opts.bargeInEnabled) {
-          this.consecutiveSpeechChunks = 0;
-          return;
-        }
-        this.consecutiveSpeechChunks++;
-        const requiredChunks = aiActive
-          ? MIN_SPEECH_CHUNKS + 2
-          : MIN_SPEECH_CHUNKS;
-
-        if (this.consecutiveSpeechChunks >= requiredChunks) {
-          this.inSpeech = true;
-          this.utteranceStartedAt = now;
-          this.silenceStartedAt = 0;
-          this.consecutiveSpeechChunks = 0;
-
-          this.opts.onSpeechStart(aiActive);
-          for (const buffered of this.preBuffer) {
-            this.opts.onChunk(buffered.slice());
-          }
-          this.preBuffer = [];
+      const bargeThreshold = Math.max(0.065, this.noiseFloor * 5.5);
+      if (rms >= bargeThreshold) {
+        this.consecutiveBargeInChunks++;
+        if (this.consecutiveBargeInChunks >= MIN_BARGE_IN_CHUNKS) {
+          this.consecutiveBargeInChunks = 0;
+          this.opts.onBargeIn();
         }
       } else {
-        this.consecutiveSpeechChunks = 0;
+        this.consecutiveBargeInChunks = 0;
       }
       return;
     }
 
-    // Active utterance: stream 40 ms chunks live to TinyASR!
+    this.consecutiveBargeInChunks = 0;
+    if (rms < Math.max(0.02, this.noiseFloor * 2.2)) {
+      this.noiseFloor = this.noiseFloor * 0.97 + rms * 0.03;
+    }
+
+    // Stream continuously to TinyASR so its built-in neural Silero VAD handles
+    // soft speech and noisy rooms without dropping words.
     this.opts.onChunk(chunk);
-
-    if (now - this.utteranceStartedAt >= MAX_UTTERANCE_MS) {
-      this.inSpeech = false;
-      this.silenceStartedAt = 0;
-      this.opts.onUtteranceEnd();
-      return;
-    }
-
-    if (rms < silenceThreshold) {
-      if (!this.silenceStartedAt) {
-        this.silenceStartedAt = now;
-      } else if (now - this.silenceStartedAt >= this.opts.pauseToleranceMs) {
-        this.inSpeech = false;
-        this.silenceStartedAt = 0;
-        this.opts.onUtteranceEnd();
-      }
-    } else {
-      this.silenceStartedAt = 0;
-    }
   }
 }

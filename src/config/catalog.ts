@@ -364,7 +364,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   autoSpeak: true,
   theme: 'evening',
   showTelemetry: true,
-  bargeInEnabled: true,
+  bargeInEnabled: false,
 };
 
 export function getAsrLanguageOption(code: string): TinyAsrLanguageOption {

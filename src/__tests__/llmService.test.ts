@@ -28,9 +28,18 @@ function createSseResponse(lines: string[]): Response {
 }
 
 describe('llmService helpers', () => {
-  it('extracts text deltas from Gemini and OpenAI-compatible SSE payloads', () => {
+  it('extracts text deltas from Gemini and OpenAI-compatible SSE payloads and ignores thought parts', () => {
     const geminiPayload = JSON.stringify({
-      candidates: [{ content: { parts: [{ text: 'I hear you. ' }] } }],
+      candidates: [
+        {
+          content: {
+            parts: [
+              { text: 'internal reasoning', thought: true },
+              { text: 'I hear you. ' },
+            ],
+          },
+        },
+      ],
     });
     expect(extractGeminiSseText(geminiPayload)).toBe('I hear you. ');
 
@@ -54,8 +63,8 @@ describe('llmService helpers', () => {
     expect(prompt).toContain('988');
   });
 
-  it('streams Gemini SSE responses and fires onFirstToken once', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+  it('streams Gemini SSE responses with thinking disabled for 2.5 models and fires onFirstToken once', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       createSseResponse([
         `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Hello ' }] } }] })}`,
         `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'there.' }] } }] })}`,
@@ -84,6 +93,36 @@ describe('llmService helpers', () => {
     expect(full).toBe('Hello there.');
     expect(deltas).toEqual(['Hello ', 'there.']);
     expect(onFirstToken).toHaveBeenCalledTimes(1);
+
+    const body = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body));
+    expect(body.generationConfig.maxOutputTokens).toBe(512);
+    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+  });
+
+  it('throws a clear error if Gemini returns an empty stream', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      createSseResponse([
+        `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'thinking...', thought: true }] } }] })}`,
+      ]),
+    );
+
+    const config: ApiConfig = {
+      provider: 'gemini',
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+      customBaseUrl: '',
+      storageMode: 'session',
+    };
+
+    await expect(
+      streamChatCompletion({
+        config,
+        messages: [{ id: '1', role: 'user', content: 'Hi', timestamp: 1 }],
+        systemPrompt: 'Be kind.',
+        signal: new AbortController().signal,
+        onDelta: () => {},
+      }),
+    ).rejects.toThrow(/empty reply/i);
   });
 
   it('streams OpenAI/Groq SSE responses cleanly', async () => {

@@ -230,6 +230,16 @@ export function App() {
                     : `${activeLang.label} via Telegram TinyASR · ${activeVoice.name} via Kokoro-82M`}
               </p>
 
+              {(pipeline.ttsProgress.stage === 'downloading' ||
+                pipeline.ttsProgress.stage === 'loading') && (
+                <div className="mt-2 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[11px] font-medium text-[var(--accent)]">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
+                  <span>
+                    {pipeline.ttsProgress.label} · {pipeline.ttsProgress.progress}%
+                  </span>
+                </div>
+              )}
+
               {/* Primary action controls */}
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
                 {pipeline.settings.interactionMode === 'push-to-talk' &&
