@@ -356,6 +356,7 @@ export const MOOD_OPTIONS: {
 
 export const DEFAULT_SETTINGS: UserSettings = {
   asrLang: 'en',
+  micDeviceId: '',
   kokoroVoice: 'af_heart',
   speakingSpeed: 0.96,
   interactionMode: 'hands-free',

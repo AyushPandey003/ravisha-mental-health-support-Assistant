@@ -131,6 +131,7 @@ export type TinyAsrEvent =
 
 export interface UserSettings {
   asrLang: TinyAsrLangCode;
+  micDeviceId: string;
   kokoroVoice: KokoroVoiceId;
   speakingSpeed: number;
   interactionMode: InteractionMode;

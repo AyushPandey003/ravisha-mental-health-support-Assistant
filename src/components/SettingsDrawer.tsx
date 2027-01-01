@@ -4,10 +4,12 @@ import {
   Loader2,
   Mic,
   Play,
+  RefreshCw,
   Sparkles,
   Volume2,
   X,
 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   KOKORO_VOICES,
   SUPPORT_MODES,
@@ -46,6 +48,24 @@ export function SettingsDrawer({
   onPreloadModels,
   onClose,
 }: SettingsDrawerProps) {
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+
+  const refreshMicDevices = useCallback(async () => {
+    try {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const list = await navigator.mediaDevices.enumerateDevices();
+      setMicDevices(list.filter((d) => d.kind === 'audioinput'));
+    } catch {
+      // Ignore device enumeration errors.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      void refreshMicDevices();
+    }
+  }, [open, refreshMicDevices]);
+
   if (!open) return null;
 
   const isLoadingModels =
@@ -177,6 +197,43 @@ export function SettingsDrawer({
               {activeLangOption.speechLangTag} speech voice for natural pronunciation.
             </p>
           )}
+        </section>
+
+        {/* Microphone Input Selection */}
+        <section className="mt-5">
+          <div className="mb-2 flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+              <Mic className="h-3.5 w-3.5 text-[var(--accent)]" />
+              Microphone Input
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshMicDevices()}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              title="Refresh microphones"
+            >
+              <RefreshCw className="h-2.5 w-2.5" />
+              Refresh
+            </button>
+          </div>
+          <select
+            value={settings.micDeviceId}
+            onChange={(e) => onUpdate({ micDeviceId: e.target.value })}
+            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
+          >
+            <option value="" className="bg-slate-900 text-slate-100">
+              System Default Microphone
+            </option>
+            {micDevices.map((device, idx) => (
+              <option
+                key={device.deviceId || `mic-${idx}`}
+                value={device.deviceId}
+                className="bg-slate-900 text-slate-100"
+              >
+                {device.label || `Microphone ${idx + 1}`}
+              </option>
+            ))}
+          </select>
         </section>
 
         {/* Kokoro-82M Voices */}

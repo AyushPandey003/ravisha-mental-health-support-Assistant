@@ -3,6 +3,7 @@ import { detectPitchHz } from './pitchDetector';
 
 export interface VoiceCaptureOptions {
   mode: InteractionMode;
+  deviceId?: string;
   bargeInEnabled: boolean;
   isAiActive: () => boolean;
   onLevel: (level: number) => void;
@@ -100,6 +101,7 @@ export class VoiceCapture {
   private workletUrl: string | null = null;
 
   private active = false;
+  private startPromise: Promise<void> | null = null;
   private noiseFloor = 0.008;
   private consecutiveBargeInChunks = 0;
   private pttRecording = false;
@@ -117,65 +119,158 @@ export class VoiceCapture {
     return this.active;
   }
 
-  async start(): Promise<void> {
-    if (this.active) return;
+  private async acquireStream(): Promise<MediaStream> {
+    const requestedId = this.opts.deviceId?.trim();
+    const isBusyOrConstraintError = (err: unknown): boolean => {
+      const name = err instanceof Error ? err.name : '';
+      return (
+        name === 'NotReadableError' ||
+        name === 'OverconstrainedError' ||
+        name === 'AbortError'
+      );
+    };
+    const isNotReadable = (err: unknown): boolean =>
+      err instanceof Error && err.name === 'NotReadableError';
 
-    if (!navigator.mediaDevices?.getUserMedia) {
+    const attempts: MediaStreamConstraints[] = requestedId
+      ? [
+          {
+            audio: {
+              deviceId: { exact: requestedId },
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          },
+          { audio: { deviceId: { exact: requestedId } } },
+        ]
+      : [
+          {
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          },
+          { audio: true },
+        ];
+
+    let lastError: unknown = null;
+    for (const constraints of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (err) {
+        lastError = err;
+        if (!isBusyOrConstraintError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    // If the default mic is busy, try alternate physical microphones before giving up.
+    if (!requestedId && isNotReadable(lastError) && navigator.mediaDevices.enumerateDevices) {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const alternates = devices.filter(
+          (d) =>
+            d.kind === 'audioinput' &&
+            d.deviceId &&
+            d.deviceId !== 'default' &&
+            d.deviceId !== 'communications',
+        );
+        for (const alt of alternates) {
+          try {
+            return await navigator.mediaDevices.getUserMedia({
+              audio: { deviceId: { exact: alt.deviceId } },
+            });
+          } catch (altErr) {
+            lastError = altErr;
+          }
+        }
+      } catch {
+        // Ignore enumerateDevices errors and surface original message below.
+      }
+    }
+
+    if (isNotReadable(lastError)) {
       throw new Error(
-        'Microphone access requires HTTPS or localhost in a modern browser.',
+        'Microphone is in use by another app or browser tab. Close other voice/call apps, pick a different mic in Settings, or type in the Conversation panel (Ravisha will still speak replies aloud).',
       );
     }
 
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-    });
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('Unable to access microphone.');
+  }
 
-    this.audioCtx = new AudioContext();
-    if (this.audioCtx.state === 'suspended') {
-      await this.audioCtx.resume();
-    }
+  async start(): Promise<void> {
+    if (this.active) return;
+    if (this.startPromise) return this.startPromise;
 
-    this.sourceNode = this.audioCtx.createMediaStreamSource(this.stream);
-    this.analyser = this.audioCtx.createAnalyser();
-    this.analyser.fftSize = 128;
-    this.analyser.smoothingTimeConstant = 0.72;
-    this.freqData = new Uint8Array(
-      new ArrayBuffer(this.analyser.frequencyBinCount),
-    );
-    this.sourceNode.connect(this.analyser);
-
-    this.silentGain = this.audioCtx.createGain();
-    this.silentGain.gain.value = 0;
-    this.silentGain.connect(this.audioCtx.destination);
-
-    if (this.audioCtx.audioWorklet) {
-      try {
-        this.workletUrl = URL.createObjectURL(
-          new Blob([WORKLET_SOURCE], { type: 'text/javascript' }),
+    this.startPromise = (async () => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error(
+          'Microphone access requires HTTPS or localhost in a modern browser.',
         );
-        await this.audioCtx.audioWorklet.addModule(this.workletUrl);
-        this.workletNode = new AudioWorkletNode(this.audioCtx, 'tinyasr-capture');
-        this.workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
-          this.handleChunk(ev.data);
-        };
-        // Route through a silent gain node so Chromium/Edge never suspend the worklet.
-        this.sourceNode.connect(this.workletNode);
-        this.workletNode.connect(this.silentGain);
-      } catch {
-        this.attachScriptProcessorFallback();
       }
-    } else {
-      this.attachScriptProcessorFallback();
-    }
 
-    this.active = true;
-    this.consecutiveBargeInChunks = 0;
-    this.scriptAccumulator = [];
+      try {
+        this.stream = await this.acquireStream();
+        this.audioCtx = new AudioContext();
+        if (this.audioCtx.state === 'suspended') {
+          await this.audioCtx.resume();
+        }
+
+        this.sourceNode = this.audioCtx.createMediaStreamSource(this.stream);
+        this.analyser = this.audioCtx.createAnalyser();
+        this.analyser.fftSize = 128;
+        this.analyser.smoothingTimeConstant = 0.72;
+        this.freqData = new Uint8Array(
+          new ArrayBuffer(this.analyser.frequencyBinCount),
+        );
+        this.sourceNode.connect(this.analyser);
+
+        this.silentGain = this.audioCtx.createGain();
+        this.silentGain.gain.value = 0;
+        this.silentGain.connect(this.audioCtx.destination);
+
+        if (this.audioCtx.audioWorklet) {
+          try {
+            this.workletUrl = URL.createObjectURL(
+              new Blob([WORKLET_SOURCE], { type: 'text/javascript' }),
+            );
+            await this.audioCtx.audioWorklet.addModule(this.workletUrl);
+            this.workletNode = new AudioWorkletNode(
+              this.audioCtx,
+              'tinyasr-capture',
+            );
+            this.workletNode.port.onmessage = (
+              ev: MessageEvent<Float32Array>,
+            ) => {
+              this.handleChunk(ev.data);
+            };
+            // Route through a silent gain node so Chromium/Edge never suspend the worklet.
+            this.sourceNode.connect(this.workletNode);
+            this.workletNode.connect(this.silentGain);
+          } catch {
+            this.attachScriptProcessorFallback();
+          }
+        } else {
+          this.attachScriptProcessorFallback();
+        }
+
+        this.active = true;
+        this.consecutiveBargeInChunks = 0;
+        this.scriptAccumulator = [];
+      } catch (err) {
+        this.stop();
+        throw err;
+      } finally {
+        this.startPromise = null;
+      }
+    })();
+
+    return this.startPromise;
   }
 
   private attachScriptProcessorFallback(): void {

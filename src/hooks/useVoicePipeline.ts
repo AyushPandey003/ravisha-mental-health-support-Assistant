@@ -228,6 +228,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     createEmptyTranscriptState(),
   );
   const activeSessionStartedRef = useRef(false);
+  const togglingMicRef = useRef(false);
   const finalizingTurnRef = useRef(false);
   const hasSpeechTextRef = useRef(false);
   const endOfTurnTimerRef = useRef<number | null>(null);
@@ -280,9 +281,10 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   useEffect(() => {
     captureRef.current?.updateOptions({
       mode: settings.interactionMode,
+      deviceId: settings.micDeviceId || undefined,
       bargeInEnabled: settings.bargeInEnabled,
     });
-  }, [settings.interactionMode, settings.bargeInEnabled]);
+  }, [settings.interactionMode, settings.micDeviceId, settings.bargeInEnabled]);
 
   const ensurePlayer = useCallback((): AudioQueuePlayer => {
     if (!playerRef.current) {
@@ -885,6 +887,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     if (!captureRef.current) {
       captureRef.current = new VoiceCapture({
         mode: settingsRef.current.interactionMode,
+        deviceId: settingsRef.current.micDeviceId || undefined,
         bargeInEnabled: settingsRef.current.bargeInEnabled,
         isAiActive: () =>
           finalizingTurnRef.current ||
@@ -936,28 +939,32 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   }, [ensureAsrLanguageLoaded, ensureTtsWorker]);
 
   const toggleListening = useCallback(async () => {
+    if (togglingMicRef.current) return;
+    togglingMicRef.current = true;
     setErrorMessage(null);
-    await ensurePlayer().unlock();
-
-    if (micActiveRef.current) {
-      clearTurnTimers();
-      captureRef.current?.stop();
-      asrWorkerRef.current?.postMessage({ type: 'abortSession' });
-      activeSessionStartedRef.current = false;
-      finalizingTurnRef.current = false;
-      hasSpeechTextRef.current = false;
-      micLevelRef.current = 0;
-      micPitchRef.current = null;
-      setMicActive(false);
-      setIsHoldingPtt(false);
-      setLiveUserCaption('');
-      if (pipelineStateRef.current === 'listening' || pipelineStateRef.current === 'transcribing') {
-        setPipelineState('idle');
-      }
-      return;
-    }
 
     try {
+      await ensurePlayer().unlock();
+
+      if (micActiveRef.current) {
+        clearTurnTimers();
+        captureRef.current?.stop();
+        asrWorkerRef.current?.postMessage({ type: 'abortSession' });
+        activeSessionStartedRef.current = false;
+        finalizingTurnRef.current = false;
+        hasSpeechTextRef.current = false;
+        micLevelRef.current = 0;
+        micPitchRef.current = null;
+        setMicActive(false);
+        micActiveRef.current = false;
+        setIsHoldingPtt(false);
+        setLiveUserCaption('');
+        if (pipelineStateRef.current === 'listening' || pipelineStateRef.current === 'transcribing') {
+          setPipelineState('idle');
+        }
+        return;
+      }
+
       setPipelineState('loading');
       await ensureAsrLanguageLoaded(settingsRef.current.asrLang);
       // Warm Kokoro-82M in the background so English voice replies start immediately.
@@ -980,6 +987,8 @@ export function useVoicePipeline(): UseVoicePipelineResult {
       setMicActive(false);
       micActiveRef.current = false;
       setPipelineState('error');
+    } finally {
+      togglingMicRef.current = false;
     }
   }, [
     clearTurnTimers,
@@ -1071,6 +1080,26 @@ export function useVoicePipeline(): UseVoicePipelineResult {
             setErrorMessage(
               err instanceof Error ? err.message : 'Failed to load language pack.',
             );
+          });
+        }
+        // Restart capture cleanly if the user switches microphones while active.
+        if (
+          partial.micDeviceId !== undefined &&
+          partial.micDeviceId !== prev.micDeviceId &&
+          micActiveRef.current &&
+          captureRef.current
+        ) {
+          captureRef.current.stop();
+          captureRef.current.updateOptions({
+            deviceId: partial.micDeviceId || undefined,
+          });
+          void captureRef.current.start().catch((err) => {
+            setErrorMessage(
+              err instanceof Error ? err.message : 'Failed to switch microphone.',
+            );
+            setMicActive(false);
+            micActiveRef.current = false;
+            setPipelineState('error');
           });
         }
         return next;
