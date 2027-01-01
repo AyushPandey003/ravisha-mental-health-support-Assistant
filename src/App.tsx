@@ -12,6 +12,7 @@ import { ApiKeyModal } from './components/ApiKeyModal';
 import { CrisisBanner } from './components/CrisisBanner';
 import { CrisisModal } from './components/CrisisModal';
 import { Header } from './components/Header';
+import { MicPitchMeter } from './components/MicPitchMeter';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { TelemetryBar } from './components/TelemetryBar';
 import { TranscriptPanel } from './components/TranscriptPanel';
@@ -216,6 +217,14 @@ export function App() {
                     ? 'Stop listening'
                     : 'Start talking with Ravisha'
                 }
+              />
+
+              <MicPitchMeter
+                active={pipeline.micActive}
+                theme={pipeline.settings.theme}
+                micLevelRef={pipeline.micLevelRef}
+                micPitchRef={pipeline.micPitchRef}
+                getMicBars={pipeline.getMicBars}
               />
 
               <p className="font-display mt-2 max-w-md text-center text-xl font-medium text-[var(--text-primary)] sm:text-2xl">

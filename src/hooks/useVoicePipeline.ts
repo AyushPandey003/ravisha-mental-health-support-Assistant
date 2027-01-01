@@ -104,6 +104,8 @@ export interface UseVoicePipelineResult {
   metrics: PipelineMetrics;
   previewingVoice: boolean;
   micLevelRef: React.MutableRefObject<number>;
+  micPitchRef: React.MutableRefObject<number | null>;
+  getMicBars: (count: number) => number[];
   getAiLevel: () => number;
   updateSettings: (partial: Partial<UserSettings>) => void;
   saveApiConfig: (next: ApiConfig) => void;
@@ -203,6 +205,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   }, [messages]);
 
   const micLevelRef = useRef(0);
+  const micPitchRef = useRef<number | null>(null);
   const asrWorkerRef = useRef<Worker | null>(null);
   const ttsWorkerRef = useRef<Worker | null>(null);
   const captureRef = useRef<VoiceCapture | null>(null);
@@ -893,6 +896,9 @@ export function useVoicePipeline(): UseVoicePipelineResult {
         onLevel: (level) => {
           micLevelRef.current = level;
         },
+        onPitch: (pitchHz) => {
+          micPitchRef.current = pitchHz;
+        },
         onBargeIn: () => {
           abortCurrentTurn(true);
           startNewAsrSessionRef.current();
@@ -941,6 +947,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
       finalizingTurnRef.current = false;
       hasSpeechTextRef.current = false;
       micLevelRef.current = 0;
+      micPitchRef.current = null;
       setMicActive(false);
       setIsHoldingPtt(false);
       setLiveUserCaption('');
@@ -1146,6 +1153,10 @@ export function useVoicePipeline(): UseVoicePipelineResult {
   }, []);
 
   const getAiLevel = useCallback(() => playerRef.current?.getLevel() ?? 0, []);
+  const getMicBars = useCallback(
+    (count: number) => captureRef.current?.getFrequencyBins(count) ?? [],
+    [],
+  );
 
   // Cleanup on unmount.
   useEffect(() => {
@@ -1176,6 +1187,8 @@ export function useVoicePipeline(): UseVoicePipelineResult {
     metrics,
     previewingVoice,
     micLevelRef,
+    micPitchRef,
+    getMicBars,
     getAiLevel,
     updateSettings,
     saveApiConfig,

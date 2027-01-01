@@ -1,10 +1,12 @@
 import type { InteractionMode } from '../types';
+import { detectPitchHz } from './pitchDetector';
 
 export interface VoiceCaptureOptions {
   mode: InteractionMode;
   bargeInEnabled: boolean;
   isAiActive: () => boolean;
   onLevel: (level: number) => void;
+  onPitch?: (pitchHz: number | null) => void;
   onChunk: (pcm16k: Float32Array) => void;
   onBargeIn: () => void;
   onUtteranceEnd: () => void;
@@ -90,6 +92,8 @@ export class VoiceCapture {
   private stream: MediaStream | null = null;
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private freqData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(64));
   private workletNode: AudioWorkletNode | null = null;
   private silentGain: GainNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
@@ -137,6 +141,14 @@ export class VoiceCapture {
     }
 
     this.sourceNode = this.audioCtx.createMediaStreamSource(this.stream);
+    this.analyser = this.audioCtx.createAnalyser();
+    this.analyser.fftSize = 128;
+    this.analyser.smoothingTimeConstant = 0.72;
+    this.freqData = new Uint8Array(
+      new ArrayBuffer(this.analyser.frequencyBinCount),
+    );
+    this.sourceNode.connect(this.analyser);
+
     this.silentGain = this.audioCtx.createGain();
     this.silentGain.gain.value = 0;
     this.silentGain.connect(this.audioCtx.destination);
@@ -200,6 +212,27 @@ export class VoiceCapture {
     this.opts.onUtteranceEnd();
   }
 
+  getFrequencyBins(barCount: number): number[] {
+    if (!this.active || !this.analyser || barCount <= 0) {
+      return [];
+    }
+    this.analyser.getByteFrequencyData(this.freqData);
+    // Focus on lower/mid vocal bins (~80 Hz–4 kHz).
+    const usableBins = Math.min(this.freqData.length, Math.max(barCount, 42));
+    const step = usableBins / barCount;
+    const out: number[] = [];
+    for (let i = 0; i < barCount; i++) {
+      const start = Math.floor(i * step);
+      const end = Math.min(usableBins, Math.max(start + 1, Math.floor((i + 1) * step)));
+      let sum = 0;
+      for (let j = start; j < end; j++) {
+        sum += this.freqData[j];
+      }
+      out.push(Math.min(1, sum / ((end - start) * 200)));
+    }
+    return out;
+  }
+
   stop(): void {
     this.active = false;
     this.pttRecording = false;
@@ -210,10 +243,13 @@ export class VoiceCapture {
     this.workletNode = null;
     this.scriptNode?.disconnect();
     this.scriptNode = null;
+    this.analyser?.disconnect();
+    this.analyser = null;
     this.silentGain?.disconnect();
     this.silentGain = null;
     this.sourceNode?.disconnect();
     this.sourceNode = null;
+    this.opts.onPitch?.(null);
 
     if (this.workletUrl) {
       URL.revokeObjectURL(this.workletUrl);
@@ -235,6 +271,9 @@ export class VoiceCapture {
     const rms = computeRms(chunk);
     const normalizedLevel = Math.min(1, rms * 10);
     this.opts.onLevel(normalizedLevel);
+    if (this.opts.onPitch) {
+      this.opts.onPitch(detectPitchHz(chunk, 16000));
+    }
 
     // Push-to-talk mode streams directly while held.
     if (this.opts.mode === 'push-to-talk') {
