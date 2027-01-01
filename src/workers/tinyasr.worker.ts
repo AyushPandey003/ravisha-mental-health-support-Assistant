@@ -113,14 +113,19 @@ async function openCache(): Promise<Cache | null> {
 async function fetchCachedBinary(
   url: string,
   expectedMb: number,
-  onProgress?: (progress: number, receivedMb: number, totalMb: number) => void,
+  onProgress?: (
+    progress: number,
+    receivedMb: number,
+    totalMb: number,
+    fromCache: boolean,
+  ) => void,
 ): Promise<{ buffer: ArrayBuffer; cached: boolean }> {
   const cache = await openCache();
   if (cache) {
     const hit = await cache.match(url);
     if (hit) {
       const buf = await hit.arrayBuffer();
-      onProgress?.(100, buf.byteLength / 1e6, buf.byteLength / 1e6);
+      onProgress?.(100, buf.byteLength / 1e6, buf.byteLength / 1e6, true);
       return { buffer: buf, cached: true };
     }
   }
@@ -144,7 +149,7 @@ async function fetchCachedBinary(
       chunks.push(value);
       received += value.byteLength;
       const pct = Math.min(99, Math.round((received / totalBytes) * 100));
-      onProgress(pct, received / 1e6, totalBytes / 1e6);
+      onProgress(pct, received / 1e6, totalBytes / 1e6, false);
     }
     rawBuffer = await new Blob(chunks as BlobPart[]).arrayBuffer();
   } else {
@@ -164,7 +169,7 @@ async function fetchCachedBinary(
     }
   }
 
-  onProgress?.(100, rawBuffer.byteLength / 1e6, rawBuffer.byteLength / 1e6);
+  onProgress?.(100, rawBuffer.byteLength / 1e6, rawBuffer.byteLength / 1e6, false);
   return { buffer: rawBuffer, cached: false };
 }
 
@@ -277,15 +282,15 @@ ctx.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       const { buffer, cached } = await fetchCachedBinary(
         msg.url,
         msg.mb,
-        (pct, receivedMb, totalMb) => {
+        (pct, receivedMb, totalMb, fromCache) => {
           ctx.postMessage({
             type: 'progress',
             stage: 'downloading',
             progress: pct,
-            label: cached
+            label: fromCache
               ? `Loading cached ${msg.file}...`
               : `Downloading ${msg.file} (${receivedMb.toFixed(1)} / ${totalMb.toFixed(1)} MB)`,
-            cached,
+            cached: fromCache,
           });
         },
       );
