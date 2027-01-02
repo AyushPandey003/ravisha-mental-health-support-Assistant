@@ -1,5 +1,6 @@
 import type { InteractionMode } from '../types';
 import { detectPitchHz } from './pitchDetector';
+import { AdaptiveVad } from './vad';
 
 export interface VoiceCaptureOptions {
   mode: InteractionMode;
@@ -8,12 +9,11 @@ export interface VoiceCaptureOptions {
   isAiActive: () => boolean;
   onLevel: (level: number) => void;
   onPitch?: (pitchHz: number | null) => void;
+  onSpeechActivity?: (isSpeaking: boolean) => void;
   onChunk: (pcm16k: Float32Array) => void;
   onBargeIn: () => void;
   onUtteranceEnd: () => void;
 }
-
-const MIN_BARGE_IN_CHUNKS = 12; // ~480 ms sustained voiced speech to barge in
 
 // Inline Blob AudioWorklet (mirrors TinyASR's official 3-tap anti-alias resampler to 16 kHz / 40 ms).
 const WORKLET_SOURCE = `
@@ -102,8 +102,8 @@ export class VoiceCapture {
 
   private active = false;
   private startPromise: Promise<void> | null = null;
-  private noiseFloor = 0.008;
-  private consecutiveBargeInChunks = 0;
+  private vad = new AdaptiveVad();
+  private lastReportedSpeaking = false;
   private pttRecording = false;
   private scriptAccumulator: number[] = [];
 
@@ -260,7 +260,8 @@ export class VoiceCapture {
         }
 
         this.active = true;
-        this.consecutiveBargeInChunks = 0;
+        this.vad.reset();
+        this.lastReportedSpeaking = false;
         this.scriptAccumulator = [];
       } catch (err) {
         this.stop();
@@ -331,7 +332,11 @@ export class VoiceCapture {
   stop(): void {
     this.active = false;
     this.pttRecording = false;
-    this.consecutiveBargeInChunks = 0;
+    this.vad.reset();
+    if (this.lastReportedSpeaking) {
+      this.lastReportedSpeaking = false;
+      this.opts.onSpeechActivity?.(false);
+    }
     this.scriptAccumulator = [];
 
     this.workletNode?.disconnect();
@@ -380,36 +385,28 @@ export class VoiceCapture {
     }
 
     const aiActive = this.opts.isAiActive();
-    if (aiActive) {
-      // Do not feed Ravisha's own speaker output into TinyASR.
-      // Only trigger opt-in barge-in on sustained, clearly voiced speech.
-      if (!this.opts.bargeInEnabled) {
-        this.consecutiveBargeInChunks = 0;
-        return;
-      }
-      const bargeThreshold = Math.max(0.11, this.noiseFloor * 7);
-      const isStrongVoice =
-        rms >= bargeThreshold &&
-        (this.opts.onPitch ? pitchHz !== null : true);
-      if (isStrongVoice) {
-        this.consecutiveBargeInChunks++;
-        if (this.consecutiveBargeInChunks >= MIN_BARGE_IN_CHUNKS) {
-          this.consecutiveBargeInChunks = 0;
-          this.opts.onBargeIn();
-        }
-      } else {
-        this.consecutiveBargeInChunks = 0;
-      }
+    const result = this.vad.process(chunk, {
+      rms,
+      pitchHz,
+      aiActive,
+      bargeInEnabled: this.opts.bargeInEnabled,
+    });
+
+    if (result.isSpeaking !== this.lastReportedSpeaking) {
+      this.lastReportedSpeaking = result.isSpeaking;
+      this.opts.onSpeechActivity?.(result.isSpeaking);
+    }
+
+    if (result.bargeInTriggered) {
+      this.opts.onBargeIn();
       return;
     }
 
-    this.consecutiveBargeInChunks = 0;
-    if (rms < Math.max(0.02, this.noiseFloor * 2.2)) {
-      this.noiseFloor = this.noiseFloor * 0.97 + rms * 0.03;
+    if (result.shouldForward) {
+      for (const pre of result.preBufferToFlush) {
+        this.opts.onChunk(pre);
+      }
+      this.opts.onChunk(chunk);
     }
-
-    // Stream continuously to TinyASR so its built-in neural Silero VAD handles
-    // soft speech and noisy rooms without dropping words.
-    this.opts.onChunk(chunk);
   }
 }
