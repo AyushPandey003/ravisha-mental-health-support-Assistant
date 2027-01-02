@@ -3,6 +3,7 @@ import {
   buildSystemPrompt,
   extractGeminiSseText,
   extractOpenAiSseText,
+  fetchAvailableModels,
   streamChatCompletion,
 } from '../services/llmService';
 import type { ApiConfig } from '../types';
@@ -153,5 +154,90 @@ describe('llmService helpers', () => {
 
     expect(full).toBe('Breathe slowly.');
     expect(deltas).toEqual(['Breathe ', 'slowly.']);
+  });
+
+  it('fetches paginated Gemini models filtered to generateContent', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-flash',
+                displayName: 'Gemini 2.5 Flash',
+                supportedGenerationMethods: ['generateContent'],
+              },
+              {
+                name: 'models/text-embedding-004',
+                displayName: 'Text Embedding 004',
+                supportedGenerationMethods: ['embedContent'],
+              },
+            ],
+            nextPageToken: 'page-2',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                supportedGenerationMethods: ['generateContent'],
+              },
+              {
+                name: 'models/gemma-3-12b-it',
+                displayName: 'Gemma 3 12B IT',
+                supportedGenerationMethods: ['generateContent'],
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const models = await fetchAvailableModels({
+      provider: 'gemini',
+      apiKey: 'test-gemini-key',
+      model: 'gemini-2.5-flash',
+      customBaseUrl: '',
+      storageMode: 'session',
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(models.map((m) => m.id)).toEqual([
+      'gemini-2.5-pro',
+      'gemini-2.5-flash',
+      'gemma-3-12b-it',
+    ]);
+  });
+
+  it('fetches OpenAI-compatible models and filters non-chat entries', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'gpt-4.1' },
+            { id: 'text-embedding-3-small' },
+            { id: 'dall-e-3' },
+            { id: 'gpt-4o-mini' },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const models = await fetchAvailableModels({
+      provider: 'openai',
+      apiKey: 'test-openai-key',
+      model: 'gpt-4o-mini',
+      customBaseUrl: '',
+      storageMode: 'session',
+    });
+
+    expect(models.map((m) => m.id)).toEqual(['gpt-4.1', 'gpt-4o-mini']);
   });
 });

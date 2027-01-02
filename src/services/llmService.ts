@@ -271,6 +271,153 @@ export async function streamChatCompletion(
   return text;
 }
 
+export interface AvailableModel {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+const NON_CHAT_MODEL_PATTERN =
+  /(embedding|dall-e|moderation|tts|babbage|davinci|audio-preview|transcribe|imagen|veo)/i;
+
+/**
+ * Fetches the real-time list of chat/generation models available for the
+ * supplied API key and provider.
+ */
+export async function fetchAvailableModels(
+  config: ApiConfig,
+): Promise<AvailableModel[]> {
+  const apiKey = config.apiKey.trim();
+  if (!apiKey) {
+    throw new Error('Enter an API key first to fetch available models.');
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 12000);
+
+  try {
+    if (config.provider === 'gemini') {
+      const baseUrl =
+        config.customBaseUrl.trim().replace(/\/+$/, '') ||
+        getProviderPreset('gemini').baseUrl;
+      const seen = new Map<string, AvailableModel>();
+      let pageToken = '';
+
+      for (let page = 0; page < 5; page++) {
+        const params = new URLSearchParams({
+          key: apiKey,
+          pageSize: '100',
+        });
+        if (pageToken) {
+          params.set('pageToken', pageToken);
+        }
+        const res = await fetch(`${baseUrl}/models?${params.toString()}`, {
+          method: 'GET',
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new Error(
+            `Gemini models lookup failed (${res.status}): ${body.slice(0, 140) || res.statusText}`,
+          );
+        }
+
+        const data = (await res.json()) as {
+          models?: Array<{
+            name?: string;
+            displayName?: string;
+            description?: string;
+            supportedGenerationMethods?: string[];
+          }>;
+          nextPageToken?: string;
+        };
+
+        for (const m of data.models ?? []) {
+          const methods = m.supportedGenerationMethods ?? [];
+          if (!methods.includes('generateContent')) continue;
+          const id = (m.name ?? '').replace(/^models\//, '').trim();
+          if (!id || seen.has(id)) continue;
+          if (NON_CHAT_MODEL_PATTERN.test(id)) continue;
+          seen.set(id, {
+            id,
+            label: m.displayName?.trim() || id,
+            description: m.description?.trim(),
+          });
+        }
+
+        pageToken = data.nextPageToken ?? '';
+        if (!pageToken) break;
+      }
+
+      return Array.from(seen.values()).sort((a, b) => {
+        const aGemini = a.id.startsWith('gemini-') ? 0 : 1;
+        const bGemini = b.id.startsWith('gemini-') ? 0 : 1;
+        if (aGemini !== bGemini) return aGemini - bGemini;
+        // Reverse sort so newer Gemini versions (e.g. 2.5, 3.0) appear first.
+        if (aGemini === 0) return b.id.localeCompare(a.id);
+        return a.id.localeCompare(b.id);
+      });
+    }
+
+    // OpenAI-compatible GET /models (Groq, OpenAI, OpenRouter, custom proxy).
+    const preset = getProviderPreset(config.provider);
+    const baseUrl = (config.customBaseUrl.trim() || preset.baseUrl).replace(
+      /\/+$/,
+      '',
+    );
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+    };
+    if (config.provider === 'openrouter') {
+      headers['HTTP-Referer'] = window.location.origin;
+      headers['X-Title'] = 'Ravisha Mental Health Companion';
+    }
+
+    const res = await fetch(`${baseUrl}/models`, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(
+        `${preset.name} models lookup failed (${res.status}): ${body.slice(0, 140) || res.statusText}`,
+      );
+    }
+
+    const data = (await res.json()) as {
+      data?: Array<{
+        id?: string;
+        name?: string;
+        description?: string;
+      }>;
+    };
+
+    const seen = new Map<string, AvailableModel>();
+    for (const m of data.data ?? []) {
+      const id = (m.id ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      if (config.provider !== 'openrouter' && NON_CHAT_MODEL_PATTERN.test(id)) {
+        continue;
+      }
+      seen.set(id, {
+        id,
+        label: m.name?.trim() || id,
+        description: m.description?.trim(),
+      });
+    }
+
+    return Array.from(seen.values()).sort((a, b) => a.id.localeCompare(b.id));
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error('Timed out while fetching available models.');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function verifyApiKey(
   config: ApiConfig,
 ): Promise<{ ok: boolean; message: string; latencyMs?: number }> {

@@ -5,14 +5,19 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getProviderPreset, PROVIDER_PRESETS } from '../config/catalog';
-import { verifyApiKey } from '../services/llmService';
+import {
+  fetchAvailableModels,
+  verifyApiKey,
+  type AvailableModel,
+} from '../services/llmService';
 import type { ApiConfig, ProviderId } from '../types';
 
 interface ApiKeyModalProps {
@@ -33,26 +38,98 @@ export function ApiKeyModal({
   const [draft, setDraft] = useState<ApiConfig>(config);
   const [showKey, setShowKey] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [liveModels, setLiveModels] = useState<AvailableModel[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
   const [verifyResult, setVerifyResult] = useState<{
     ok: boolean;
     message: string;
     latencyMs?: number;
   } | null>(null);
+  const fetchSeqRef = useRef(0);
+
+  const loadModels = useCallback(async (targetConfig: ApiConfig) => {
+    const key = targetConfig.apiKey.trim();
+    if (!key) {
+      setLiveModels([]);
+      setModelsError(null);
+      return;
+    }
+
+    const seq = ++fetchSeqRef.current;
+    setLoadingModels(true);
+    setModelsError(null);
+    try {
+      const models = await fetchAvailableModels(targetConfig);
+      if (seq !== fetchSeqRef.current) return;
+      setLiveModels(models);
+      if (models.length === 0) {
+        setModelsError('No compatible generation models returned for this key.');
+      }
+    } catch (error) {
+      if (seq !== fetchSeqRef.current) return;
+      setLiveModels([]);
+      setModelsError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to fetch available models.',
+      );
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        setLoadingModels(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (open) {
       setDraft(config);
       setVerifyResult(null);
+      setLiveModels([]);
+      setModelsError(null);
+      if (config.apiKey.trim().length >= 16) {
+        void loadModels(config);
+      }
+    } else {
+      fetchSeqRef.current += 1;
     }
-  }, [open, config]);
+  }, [open, config, loadModels]);
+
+  // Gently auto-fetch models when the user pastes or finishes typing an API key.
+  useEffect(() => {
+    if (!open) return;
+    const key = draft.apiKey.trim();
+    if (key.length < 16) {
+      setLiveModels([]);
+      setModelsError(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadModels(draft);
+    }, 650);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, draft.apiKey, draft.provider, draft.customBaseUrl, loadModels]);
 
   if (!open) return null;
 
   const preset = getProviderPreset(draft.provider);
+  const baseOptions: AvailableModel[] =
+    liveModels.length > 0 ? liveModels : preset.models;
+  const hasCurrentInOptions = baseOptions.some((m) => m.id === draft.model);
+  const modelOptions: AvailableModel[] =
+    draft.model.trim() && !hasCurrentInOptions
+      ? [
+          { id: draft.model.trim(), label: `${draft.model.trim()} (Custom)` },
+          ...baseOptions,
+        ]
+      : baseOptions;
 
   const selectProvider = (provider: ProviderId) => {
     const nextPreset = getProviderPreset(provider);
     setVerifyResult(null);
+    setLiveModels([]);
+    setModelsError(null);
     setDraft((prev) => ({
       ...prev,
       provider,
@@ -67,6 +144,9 @@ export function ApiKeyModal({
     const result = await verifyApiKey(draft);
     setVerifyResult(result);
     setChecking(false);
+    if (result.ok) {
+      void loadModels(draft);
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -200,30 +280,54 @@ export function ApiKeyModal({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label
-                htmlFor="byok-model"
-                className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
-              >
-                Model
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label
+                  htmlFor="byok-model"
+                  className="text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  Model
+                </label>
+                <div className="flex items-center gap-1.5">
+                  {liveModels.length > 0 && !loadingModels && (
+                    <span className="rounded-full bg-emerald-400/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                      {liveModels.length} live
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void loadModels(draft)}
+                    disabled={loadingModels || !draft.apiKey.trim()}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                    title="Fetch real-time available models for this API key"
+                  >
+                    {loadingModels ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-2.5 w-2.5" />
+                    )}
+                    {loadingModels ? 'Fetching…' : 'Refresh'}
+                  </button>
+                </div>
+              </div>
               <select
                 id="byok-model"
-                value={
-                  preset.models.some((m) => m.id === draft.model)
-                    ? draft.model
-                    : preset.defaultModel
-                }
+                value={draft.model.trim() || modelOptions[0]?.id || preset.defaultModel}
                 onChange={(e) =>
                   setDraft((prev) => ({ ...prev, model: e.target.value }))
                 }
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
               >
-                {preset.models.map((m) => (
+                {modelOptions.map((m) => (
                   <option key={m.id} value={m.id} className="bg-slate-900 text-slate-100">
                     {m.label}
                   </option>
                 ))}
               </select>
+              {modelsError && (
+                <p className="mt-1 text-[10px] leading-snug text-amber-300/90">
+                  {modelsError}
+                </p>
+              )}
             </div>
 
             <div>
