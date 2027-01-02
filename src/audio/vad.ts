@@ -21,17 +21,18 @@ export interface VadStepResult {
 }
 
 const PRE_BUFFER_CHUNKS = 9; // ~360 ms @ 40 ms/chunk
-const SPEECH_ONSET_CHUNKS = 3; // ~120 ms sustained speech to reject clicks/pops
-const HANGOVER_CHUNKS = 16; // ~640 ms grace window across word pauses
+const SPEECH_ONSET_CHUNKS = 2; // ~80 ms sustained speech to reject single clicks/pops
+const HANGOVER_CHUNKS = 18; // ~720 ms grace window across word pauses + trailing silence for TinyASR
 const BARGE_IN_CHUNKS = 15; // ~600 ms sustained loud voiced speech
 
 /**
  * Pure, testable adaptive Voice Activity Detector (VAD) tuned for
  * hands-free voice companions. Rejects transient taps, steady room hum,
- * and small disturbances during AI playback while preserving opening syllables.
+ * and small disturbances during AI playback while staying sensitive to
+ * quiet laptop microphones and preserving opening syllables.
  */
 export class AdaptiveVad {
-  private noiseFloor = 0.008;
+  private noiseFloor = 0.004;
   private isSpeaking = false;
   private onsetChunks = 0;
   private hangoverRemaining = 0;
@@ -107,8 +108,8 @@ export class AdaptiveVad {
 
     // Normal listening mode.
     this.bargeInChunks = 0;
-    const speechThreshold = Math.max(0.022, this.noiseFloor * 3.0);
-    const silenceThreshold = Math.max(0.015, this.noiseFloor * 2.1);
+    const speechThreshold = Math.max(0.010, this.noiseFloor * 2.2);
+    const silenceThreshold = Math.max(0.007, this.noiseFloor * 1.5);
 
     // Slowly adapt noise floor only when below the speech threshold.
     if (!this.isSpeaking && rms < speechThreshold * 0.85) {

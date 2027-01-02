@@ -60,25 +60,17 @@ describe('AdaptiveVad', () => {
       bargeInEnabled: false,
     });
 
-    // 3 consecutive speech frames trigger onset and flush pre-buffer.
-    let onsetRes = vad.process(frameWithRms(0.06), {
-      rms: 0.06,
+    // 2 consecutive speech frames trigger onset and flush pre-buffer.
+    let onsetRes = vad.process(frameWithRms(0.03), {
+      rms: 0.03,
       pitchHz: 180,
       aiActive: false,
       bargeInEnabled: false,
     });
     expect(onsetRes.speechStarted).toBe(false);
 
-    onsetRes = vad.process(frameWithRms(0.06), {
-      rms: 0.06,
-      pitchHz: 180,
-      aiActive: false,
-      bargeInEnabled: false,
-    });
-    expect(onsetRes.speechStarted).toBe(false);
-
-    onsetRes = vad.process(frameWithRms(0.06), {
-      rms: 0.06,
+    onsetRes = vad.process(frameWithRms(0.03), {
+      rms: 0.03,
       pitchHz: 180,
       aiActive: false,
       bargeInEnabled: false,
@@ -101,7 +93,7 @@ describe('AdaptiveVad', () => {
 
     // Prolonged silence eventually closes the gate cleanly.
     let closed = false;
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 24; i++) {
       const endRes = vad.process(frameWithRms(0.004), {
         rms: 0.004,
         pitchHz: null,

@@ -993,7 +993,24 @@ export function useVoicePipeline(): UseVoicePipelineResult {
           micPitchRef.current = pitchHz;
         },
         onSpeechActivity: (isSpeaking) => {
+          const wasSpeaking = isUserSpeakingRef.current;
           isUserSpeakingRef.current = isSpeaking;
+          // When the user finishes speaking and we already have partial words,
+          // finalize promptly after a short grace window so replies never hang.
+          if (
+            wasSpeaking &&
+            !isSpeaking &&
+            hasSpeechTextRef.current &&
+            activeSessionStartedRef.current &&
+            settingsRef.current.interactionMode === 'hands-free' &&
+            !llmStreamingRef.current &&
+            pendingTtsChunksRef.current === 0 &&
+            !playerRef.current?.isPlaying()
+          ) {
+            scheduleEndOfTurnTimer(
+              Math.min(550, settingsRef.current.pauseToleranceMs),
+            );
+          }
         },
         onBargeIn: () => {
           abortCurrentTurn(true);
@@ -1012,7 +1029,7 @@ export function useVoicePipeline(): UseVoicePipelineResult {
       });
     }
     return captureRef.current;
-  }, [abortCurrentTurn]);
+  }, [abortCurrentTurn, scheduleEndOfTurnTimer]);
 
   const preloadModels = useCallback(async () => {
     setErrorMessage(null);
